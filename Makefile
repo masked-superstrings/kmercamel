@@ -1,4 +1,4 @@
-.PHONY: all clean test cpptest converttest verify quick-verify
+.PHONY: all clean test cpptest bmstest converttest verify quick-verify
 
 CXX=         g++
 CXXFLAGS=    -g -Wall -Wno-unused-function -std=c++17 -O2 -I/opt/homebrew/include
@@ -13,7 +13,10 @@ DATA=        data
 
 all: kmercamel
 
-test: cpptest verify
+test: cpptest bmstest verify
+
+bmstest: kmercamel
+	python3 $(TESTS)/bms_test.py
 
 mask-verify:
 	./verify.py --k 13 --superstring_path $(DATA)/global-k13c.fa $(DATA)/spneumoniae.fa

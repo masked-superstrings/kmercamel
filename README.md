@@ -79,7 +79,23 @@ For a super-efficient compression of the superstring (often <2 bits / bp), you u
 
 If the masked superstrings are to be computed from simplitigs/unitigs, change the first line to `kmercamel compute -k 31 -o ms.msfa -S simplitigs.fa`.
 
-Add `-A alignment.txt` with `-S` to save an alignment mask as a single line of `0`/`1` characters (without a FASTA header), with one character per superstring base. A `1` marks the start of an incoming simplitig/unitig joined by an overlap of exactly `k-1` bases; all other positions are `0`. To recover the input sequences, split each uppercase run of the default masked superstring before every alignment `1`, then extend each piece by the next `k-1` superstring bases and uppercase it. Sequences may be reordered and reverse complemented (use `-u` to preserve orientation). Use the default mask for reconstruction, rather than the max-one mask from `-M`.
+### BMS archives of unitigs
+
+The BMS (BiGreedy Masked Superstring) storage format losslessly stores unitigs, up to their order and orientation, together with their abundances.
+```
+kmercamel bms -k 31 -A unitigs.fa          # Creates unitigs.superstr, unitigs.mask, unitigs.joins, and unitigs.abundances
+xz -T1 -9 unitigs.superstr
+bzip2 --best unitigs.mask unitigs.joins unitigs.abundances
+```
+The input is assumed to consist of unitigs, but this is not checked. The four output files are:
+- `.superstr`: the BiGreedy superstring S as a single line over `ACGT` (the same superstring as `compute -S`),
+- `.mask`: the default min-one mask M of S as a single line of `0`/`1` characters,
+- `.joins`: a single line J of `0`/`1` characters of the same length; `J[i] = 1` iff a unitig starts at position `i` and is merged with the previous unitig by a `(k-1)`-overlap,
+- `.abundances` (only with `-A`): the abundance of each unitig multiplied by 10 and rounded, one per line, in the order in which the unitigs appear in S. The abundance is read from the `ka:f:` header tag (Logan) or, if absent, the `km:f:` tag (BCALM).
+
+To decode the unitigs, split S into the maximal runs of ones in M, extend each run by the next `k-1` characters of S, and split these simplitigs at the ones in J (each piece again extended by `k-1` characters).
+The unitigs may be reordered and reverse complemented (use `-u` to preserve orientation).
+The output files are named after the input with `.gz` and `.fa`/`.fasta`/`.fna` removed; use `-o PREFIX` to choose another prefix.
 
 
 ### k-mer set indexing
@@ -129,6 +145,12 @@ Compute lower bound on the minimum possible superstring length of a k-mer set:
 ./kmercamel lowerbound -k 31 -z 2 yourfile.fa   # Filter k-mer with fewer occurrences than 2
 ```
 
+Compute the BMS archive from unitigs (see [above](#bms-archives-of-unitigs)):
+```
+kmercamel bms -k 31 unitigs.fa                # Superstring, mask, and unitig joins
+kmercamel bms -k 31 -A -o out unitigs.fa.gz   # Also abundances; output to out.superstr, out.mask, out.joins, out.abundances
+```
+
 To view all options for a particular subcommand, run `kmercamel <subcommand> -h`.
 
 
@@ -166,6 +188,8 @@ You can verify all the algorithms for `1 < k < 128` on a *S. pneumoniae* by runn
 To run it on another dataset, see the [verification script](./verify.py).
 
 You can run the C++ unittests by `make cpptest`.
+
+The `bms` subcommand is tested by `python3 tests/bms_test.py` (after `make kmercamel`).
 
 To run all the test, simply run `make test`.
 

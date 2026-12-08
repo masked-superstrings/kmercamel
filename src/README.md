@@ -33,6 +33,8 @@ Since this map can be quite memory demanding for pan-genomes, we store at each t
 
 The global greedy is implemented in the `global.h` file.
 
+The BMS storage format (`bms` subcommand) is implemented in the `bms.h` file. It runs the global greedy on the input unitigs and, while traversing the resulting Hamiltonian path, records the unitig joins by `(k-1)`-overlaps and the order of unitigs (for abundances).
+
 ## Local greedy
 
 The local greedy in its core works as follows:
