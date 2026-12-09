@@ -11,6 +11,7 @@ KSEQ_INIT(gzFile, gzread)
 
 #include "kmers.h"
 #include "khash_utils.h"
+#include "fasta_reader.h"
 #include <chrono>
 #include <iomanip>
 #include <ctime>   
@@ -107,13 +108,16 @@ template <typename kmer_t, typename kh_S_t, typename kh_wrapper_t>
 void ReadKMers(kh_S_t *kMers, kh_wrapper_t wrapper, kmer_t _, std::string &path, int k, bool complements,
                bool case_sensitive = false) {
     gzFile fp = OpenFile(path);
-    kseq_t *seq = kseq_init(fp);
-
-    while (kseq_read(seq) >= 0) {
-        AddKMers(kMers, wrapper, _, seq->seq.l, seq->seq.s, k, complements, case_sensitive);
+    try {
+        FastaReader reader(fp);
+        FastaReader::Record record;
+        while (reader.next(record)) {
+            AddKMers(kMers, wrapper, _, record.length, record.sequence, k, complements, case_sensitive);
+        }
+    } catch (...) {
+        gzclose(fp);
+        throw;
     }
-
-    kseq_destroy(seq);
     gzclose(fp);
 }
 
@@ -123,21 +127,23 @@ template <typename kmer_t, typename kh_S_t, typename kh_wrapper_t>
 void ReadKMersFiltered(kh_S_t *kMers, kh_wrapper_t wrapper, kmer_t _, std::string &path, int k, bool complements,
                uint16_t min_frequency) {
     gzFile fp = OpenFile(path);
-    kseq_t *seq = kseq_init(fp);
-    
     auto kMersFrequencies = wrapper.kh_init_freq_map();
-
-    while (kseq_read(seq) >= 0) {
-        AddKMersWithFrequencies(kMersFrequencies, wrapper, _, seq->seq.l, seq->seq.s, k, complements);
+    try {
+        FastaReader reader(fp);
+        FastaReader::Record record;
+        while (reader.next(record)) {
+            AddKMersWithFrequencies(kMersFrequencies, wrapper, _, record.length, record.sequence, k, complements);
+        }
+    } catch (...) {
+        wrapper.kh_destroy_freq_map(kMersFrequencies);
+        gzclose(fp);
+        throw;
     }
-
+    gzclose(fp);
 
     auto kMersVec = kMersToVecFiltered(kMersFrequencies, _, min_frequency);
     wrapper.kh_destroy_freq_map(kMersFrequencies);
     kMersFromVec(kMers, wrapper, kMersVec);
-
-    kseq_destroy(seq);
-    gzclose(fp);
 }
 
 

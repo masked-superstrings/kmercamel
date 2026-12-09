@@ -101,7 +101,6 @@ int usage_subcommand(std::string subcommand) {
 }
 
 constexpr int MAX_K = 127;
-constexpr int SIMPLITIG_RATIO_THRESHOLD = 5;
 
 // For backward compatibility
 static std::string normalize_compute_algorithm(const std::string &algorithm) {
@@ -154,7 +153,6 @@ int kmercamel(kh_wrapper_t wrapper, kmer_t kmer_type, std::string path, int k, i
     else if (algorithm == "greedy" || algorithm == "local-greedy") {
 
         auto *kMers = wrapper.kh_init_set();
-        size_t kmer_count;
         if (!assume_simplitigs) {
             if (min_frequency == 1) {
                 ReadKMers(kMers, wrapper, kmer_type, path, k, complements);
@@ -166,30 +164,29 @@ int kmercamel(kh_wrapper_t wrapper, kmer_t kmer_type, std::string path, int k, i
                 std::cerr << "Path '" << path << "' contains no k-mers. Make sure that your file is a FASTA or gzipped FASTA." << std::endl;
                 return usage_subcommand("compute");
             }
-            kmer_count = kh_size(kMers);
-            WriteLog("Finished collecting k-mers: " + std::to_string(kmer_count) + " " + std::to_string(k) + "-mers.");
+            WriteLog("Finished collecting k-mers: " + std::to_string(kh_size(kMers)) + " " + std::to_string(k) + "-mers.");
         }
         
         d_max = std::min(k - 1, d_max);
         if (!lower_bound) WriteName(path, algorithm, k, false, !complements, *of);
         if (maskf != nullptr) WriteName(path, algorithm, k, true, !complements, *maskf);
         if (algorithm == "greedy") {
-            std::vector<simplitig_t> simplitigs;
+            PackedSequences simplitigs;
             if (!assume_simplitigs) {
                 simplitigs = get_simplitigs(kMers, wrapper, kmer_type, k, complements);
                 wrapper.kh_destroy_set(kMers);
             } else {
-                simplitigs = simplitigs_from_fasta(path);
+                wrapper.kh_destroy_set(kMers);
+                simplitigs = simplitigs_from_fasta(path, k);
+                if (simplitigs.empty()) {
+                    std::cerr << "Path '" << path << "' contains no k-mers. Make sure that your file is a FASTA or gzipped FASTA." << std::endl;
+                    return usage_subcommand(lower_bound ? "lowerbound" : "compute");
+                }
             }
             WriteLog("Finished 1. part: simplitigs (" + std::to_string(simplitigs.size()) + " simplitigs).");
-            if (!assume_simplitigs && simplitigs.size() * SIMPLITIG_RATIO_THRESHOLD >= kmer_count) {
-               WriteLog("2. part: Number of simplitigs over threshold, computing directly from k-mers.");
-               auto kMerVec = simplitigs_to_kmer_vec(kmer_type, simplitigs, k, kmer_count);
-               PartialPreSort(kMerVec, k);
-               if (!lower_bound) GlobalSparse(wrapper, kMerVec, *of, maskf, k, complements);
-               else std::cout << LowerBoundLengthSparse(wrapper, kMerVec, k, complements);
-            }
-            else if (lower_bound) std::cout << LowerBoundLength(wrapper, kmer_type, simplitigs, k, complements);
+            // The greedy algorithm on simplitigs is efficient even if most of them are isolated k-mers,
+            // so there is no need to compute directly from k-mers (GlobalSparse) in such a case.
+            if (lower_bound) std::cout << LowerBoundLength(simplitigs, k, complements);
             else Global(wrapper, kmer_type, simplitigs, *of, maskf, k, complements);
         } else {
             Local(kMers, wrapper, kmer_type, *of, k, d_max, complements);
@@ -393,11 +390,11 @@ int camel_bms(int argc, char **argv) {
     if (prefix.empty()) prefix = BMSPrefix(path);
 
     WriteLog("Started computation of BMS from unitigs '" + path + "'.");
-    std::vector<int64_t> abundances;
-    std::vector<simplitig_t> unitigs;
+    RawVector<int64_t> abundances;
+    PackedSequences unitigs;
     try {
         unitigs = ReadUnitigs(path, k, output_abundances ? &abundances : nullptr);
-    } catch (std::invalid_argument &e) {
+    } catch (std::exception &e) {
         std::cerr << "Error reading '" << path << "': " << e.what() << std::endl;
         return 1;
     }
@@ -419,14 +416,8 @@ int camel_bms(int argc, char **argv) {
         }
     }
     std::ostream *abundancesf = output_abundances ? &outputs[3] : nullptr;
-    const std::vector<int64_t> *abundancesp = output_abundances ? &abundances : nullptr;
-    if (k < 32) {
-        BMS(kmer_dict64_t(), kmer64_t(0), unitigs, k, complements, outputs[0], outputs[1], outputs[2], abundancesp, abundancesf);
-    } else if (k < 64) {
-        BMS(kmer_dict128_t(), kmer128_t(0), unitigs, k, complements, outputs[0], outputs[1], outputs[2], abundancesp, abundancesf);
-    } else {
-        BMS(kmer_dict256_t(), kmer256_t(0), unitigs, k, complements, outputs[0], outputs[1], outputs[2], abundancesp, abundancesf);
-    }
+    const RawVector<int64_t> *abundancesp = output_abundances ? &abundances : nullptr;
+    BMS(unitigs, k, complements, outputs[0], outputs[1], outputs[2], abundancesp, abundancesf);
     for (size_t i = 0; i < extensions.size(); ++i) {
         outputs[i].close();
         if (!outputs[i]) {
@@ -793,7 +784,7 @@ int camel_spss_to_ms(int argc, char **argv) {
     return 0;
 }
 
-int main(int argc, char **argv) {
+int run(int argc, char **argv) {
     if (argc == 1 || std::string(argv[1]) == "-h") {
         usage();
         return 0;
@@ -816,5 +807,16 @@ int main(int argc, char **argv) {
     } else {
         std::cerr << "Command '" << argv[1] << "' not recognized." << std::endl;
         return usage(); 
+    }
+}
+
+int main(int argc, char **argv) {
+    // The output is written in large blocks; there is no need to synchronize the C++ streams with stdio.
+    std::ios_base::sync_with_stdio(false);
+    try {
+        return run(argc, argv);
+    } catch (std::exception &e) {
+        std::cerr << "Error: " << e.what() << std::endl;
+        return 1;
     }
 }

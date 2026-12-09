@@ -1,104 +1,95 @@
 #pragma once
 
 #include <vector>
+#include <string>
 #include <cassert>
 #include <cmath>
+#include <cstdint>
+#include <algorithm>
+#include <stdexcept>
 #include "kmers.h"
 #include "parser.h"
 #include "local.h"
 #include "khash_utils.h"
+#include "sequences.h"
+#include "fasta_reader.h"
 
-typedef std::vector<bool> simplitig_t;
+// Simplitigs are stored as PackedSequences, i.e., consecutively with two bits per nucleotide.
 
+/// Return the number of k-mers in the given simplitig.
+inline size_t kmers_in_simplitig(const PackedSequences &simplitigs, size_t index, int k) {
+    return simplitigs.length(index) - k + 1;
+}
 
-simplitig_t simplitig_reverse_complement(simplitig_t forward) {
-    simplitig_t reverse(forward.size());
-    for (size_t i = 0; i < forward.size(); ++i) {
-        size_t rc_position = (forward.size() - i - 1) ^ 1;
-        reverse[rc_position] = 1 ^ forward[i];
+/// Return the simplitigs given as strings; meant mainly for tests.
+inline PackedSequences simplitigs_from_strings(const std::vector<std::string> &sequences) {
+    PackedSequences simplitigs;
+    for (const std::string &sequence : sequences) {
+        if (!simplitigs.append(sequence)) throw std::invalid_argument("sequence '" + sequence + "' contains a non-ACGT character");
     }
-    return reverse;
+    return simplitigs;
 }
 
-char simplitig_at_index(simplitig_t &simplitig, size_t index) {
-    return letters[simplitig[2 * index] * 2 + simplitig[2 * index + 1]];
-}
-
-inline size_t kmers_in_simplitig(simplitig_t &simplitig, int k) {
-    return simplitig.size() / 2 - k + 1;
-}
-
-template <typename kmer_t>
-kmer_t kmer_at_simplitig_index(kmer_t kmer_type, simplitig_t &simplitig, int k, size_t index) {
-    kmer_t ret = 0;
-    for (size_t i = 2 * index; i < 2 * (index + k); ++i) {
-        ret <<= 1;
-        ret |= simplitig[i];
+/// Call consumer(k-mer) for each k-mer of each simplitig.
+template <typename kmer_t, typename ConsumerF>
+void for_each_simplitig_kmer(kmer_t, const PackedSequences &simplitigs, int k, ConsumerF &&consumer) {
+    const kmer_t mask = (kmer_t(1) << (2 * k)) - kmer_t(1);
+    for (size_t index = 0; index < simplitigs.size(); ++index) {
+        size_t length = simplitigs.length(index);
+        if (length < (size_t)k) continue;
+        uint64_t position = simplitigs.offset(index);
+        kmer_t kmer = simplitigs.kmer<kmer_t>(position, k);
+        consumer(kmer);
+        for (size_t i = k; i < length; ++i) {
+            kmer = ((kmer << 2) | kmer_t(simplitigs.at(position + i))) & mask;
+            consumer(kmer);
+        }
     }
-    return ret;
 }
 
 template <typename kmer_t, typename kh_S_t, typename kh_wrapper_t>
-void fill_kmers(kh_S_t kmers, kh_wrapper_t wrapper, kmer_t kmer_type, std::vector<simplitig_t> simplitigs, int k) {
-    for (auto simplitig : simplitigs) {
-        auto simplitig_kmers = kmers_in_simplitig(simplitig, k);
-        for (size_t i = 0; i < simplitig_kmers; ++i) {
-            auto kmer = kmer_at_simplitig_index(kmer_type, simplitig, k, i);
-            int ret;
-            wrapper.kh_put_to_set(kmers, kmer, &ret);
-        }
-    }
+void fill_kmers(kh_S_t *kmers, kh_wrapper_t wrapper, kmer_t kmer_type, const PackedSequences &simplitigs, int k) {
+    for_each_simplitig_kmer(kmer_type, simplitigs, k, [&](kmer_t kmer) {
+        int ret;
+        wrapper.kh_put_to_set(kmers, kmer, &ret);
+    });
 }
 
 template <typename kmer_t>
-std::vector<kmer_t> simplitigs_to_kmer_vec(kmer_t kmer_type, std::vector<simplitig_t> simplitigs, int k, size_t length_estimate) {
+std::vector<kmer_t> simplitigs_to_kmer_vec(kmer_t kmer_type, const PackedSequences &simplitigs, int k, size_t length_estimate) {
     std::vector<kmer_t> result;
     result.reserve(length_estimate);
-    for (auto simplitig : simplitigs) {
-        auto simplitig_kmers = kmers_in_simplitig(simplitig, k);
-        for (size_t i = 0; i < simplitig_kmers; ++i) {
-            auto kmer = kmer_at_simplitig_index(kmer_type, simplitig, k, i);
-            result.push_back(kmer);
-        }
-    }
+    for_each_simplitig_kmer(kmer_type, simplitigs, k, [&](kmer_t kmer) { result.push_back(kmer); });
     return result;
 }
 
-
-template <typename kmer_t>
-kmer_t simplitig_first(kmer_t kmer_type, simplitig_t &simplitig, int k) {
-    return kmer_at_simplitig_index(kmer_type, simplitig, k, 0);
-}
-
-template <typename kmer_t>
-kmer_t simplitig_last(kmer_t kmer_type, simplitig_t &simplitig, int k) {
-    return kmer_at_simplitig_index(kmer_type, simplitig, k, kmers_in_simplitig(simplitig, k) - 1); 
-}
-
-simplitig_t simplitig_from_string(std::string sequence) {
-    simplitig_t ret(2 * sequence.size());
-    for (size_t i = 0; i < sequence.size(); ++i) {
-        uint8_t x = nucleotideToInt[(uint8_t)sequence[i]];
-        assert(x <= 3);
-        ret[2 * i] = x & 2;
-        ret[2 * i + 1] = x & 1;
-    }
-    return ret;
-}
-
-std::vector<simplitig_t> simplitigs_from_fasta(std::string &path) {
-    std::vector<simplitig_t> simplitigs;
-    
+/// Read the simplitigs (or unitigs) from the given FASTA file.
+/// Sequences are split at characters other than ACGT (in any case) and the parts shorter than k are skipped,
+/// i.e., the k-mers of the simplitigs are those of the file.
+/// The input is not checked to actually consist of simplitigs.
+inline PackedSequences simplitigs_from_fasta(std::string &path, int k) {
+    PackedSequences simplitigs;
     gzFile fp = OpenFile(path);
-    kseq_t *seq = kseq_init(fp);
-
-    while (kseq_read(seq) >= 0) {
-        simplitigs.push_back(simplitig_from_string(seq->seq.s));
+    try {
+        FastaReader reader(fp);
+        FastaReader::Record record;
+        while (reader.next(record)) {
+            if (record.length < (size_t)k) continue;
+            if (simplitigs.append(record.sequence, record.length)) continue;
+            // There is a character other than ACGT.
+            size_t begin = 0;
+            for (size_t i = 0; i <= record.length; ++i) {
+                if (i < record.length && nucleotideToInt[(uint8_t)record.sequence[i]] < 4) continue;
+                if (i - begin >= (size_t)k) simplitigs.append(record.sequence + begin, i - begin);
+                begin = i + 1;
+            }
+        }
+    } catch (...) {
+        gzclose(fp);
+        throw;
     }
-
-    kseq_destroy(seq);
     gzclose(fp);
-
+    simplitigs.shrink_to_fit();
     return simplitigs;
 }
 
@@ -136,11 +127,13 @@ inline uint8_t simplitig_right_rev_extension(kmer_t &forward, kmer_t &backward, 
     return -1;
 }
 
-/// Find the next simplitig.
+/// Find the next simplitig and return its nucleotides (encoded as 0 to 3) in the given vector.
 /// Also remove the used k-mers from kMers.
 /// If complements are true, it is expected that kMers only contain one k-mer from a complementary pair.
+/// The second vector is used as a working space.
 template <bool complements, typename kmer_t, typename kh_S_t, typename kh_wrapper_t>
-simplitig_t next_simplitig(kh_S_t *kMers, kh_wrapper_t wrapper, kmer_t begin, int k) {
+void next_simplitig(kh_S_t *kMers, kh_wrapper_t wrapper, kmer_t begin, int k,
+                    std::vector<uint8_t> &simplitig, std::vector<uint8_t> &left_extensions) {
      // Maintain the first and last k-mer in the simplitig.
     kmer_t last = begin, first = begin;
     kmer_t last_complement = ReverseComplement(begin, k);
@@ -148,58 +141,44 @@ simplitig_t next_simplitig(kh_S_t *kMers, kh_wrapper_t wrapper, kmer_t begin, in
     if constexpr (!complements) {
         first_complement = last_complement = kmer_t(-1);
     }
-    // Assumes that the largest simplitig is in order of sqrt(n) to save some time resizing the vector.
-    size_t size_estimate = std::sqrt(kh_size(kMers)) * 2;
-    simplitig_t simplitig_front;
-    simplitig_t simplitig_back(2 * k);
-    simplitig_front.reserve(size_estimate);
-    simplitig_back.reserve(2 * k + size_estimate);
-    for (int i = 0; i < 2 * k; ++i) {
-        simplitig_back[2 * k - i - 1] = last & (kmer_t(1) << i);
-    }
     eraseKMer(kMers, wrapper, last, k, complements);
+    // The right extensions are collected in the simplitig behind a place for the initial k-mer.
+    simplitig.clear();
+    simplitig.resize(k);
     while (true) {
         uint8_t ext = simplitig_right_rev_extension<complements>(last, last_complement, kMers, wrapper, k);
-        if (ext == uint8_t(-1)) {
-            // No right extension found.
-            break;
-        } else {
-            // Extend the simplitig to the right.
-
-            simplitig_back.push_back(!(ext & 2));
-            simplitig_back.push_back(!(ext & 1));
-        }
-    } 
+        // No right extension found.
+        if (ext == uint8_t(-1)) break;
+        // Extend the simplitig to the right.
+        simplitig.push_back(3 ^ ext);
+    }
+    left_extensions.clear();
     while(true) {
         uint8_t ext = simplitig_right_rev_extension<complements>(first_complement, first, kMers,  wrapper, k);
-        if (ext == uint8_t(-1)) {
-            // No left extension found.
-            break;
-        } else {
-            // Extend the simplitig to the left.
-            simplitig_front.push_back(ext & 1);
-            simplitig_front.push_back(ext & 2);
-        }
+        // No left extension found.
+        if (ext == uint8_t(-1)) break;
+        // Extend the simplitig to the left.
+        left_extensions.push_back(ext);
     }
-
-    std::reverse(simplitig_front.begin(), simplitig_front.end());
-    simplitig_front.reserve(simplitig_front.size() + simplitig_back.size());
-    for (bool b : simplitig_back) simplitig_front.push_back(b);
-    return simplitig_front;
+    for (int i = 0; i < k; ++i) simplitig[i] = (uint8_t)(uint64_t)AtIndex(begin, k, i);
+    // The left extensions are in the reversed order.
+    std::reverse(left_extensions.begin(), left_extensions.end());
+    simplitig.insert(simplitig.begin(), left_extensions.begin(), left_extensions.end());
 }
 
 template <typename kmer_t, typename kh_S_t, typename kh_wrapper_t>
-std::vector<simplitig_t> get_simplitigs(kh_S_t *kMers, kh_wrapper_t wrapper, kmer_t _, int k, bool complements) {
+PackedSequences get_simplitigs(kh_S_t *kMers, kh_wrapper_t wrapper, kmer_t _, int k, bool complements) {
     size_t lastIndex = 0;
-    std::vector<simplitig_t> simplitigs;
+    PackedSequences simplitigs;
+    std::vector<uint8_t> simplitig, left_extensions;
     while(true) {
         kmer_t begin = nextKMer(kMers, _, lastIndex);
         // No more k-mers.
-        if (begin == kmer_t(-1)) return simplitigs;
-        simplitig_t next;
-        if (complements) next = next_simplitig<true>(kMers, wrapper, begin, k);
-        else next = next_simplitig<false>(kMers, wrapper, begin, k);
-        simplitigs.emplace_back(next);
+        if (begin == kmer_t(-1)) break;
+        if (complements) next_simplitig<true>(kMers, wrapper, begin, k, simplitig, left_extensions);
+        else next_simplitig<false>(kMers, wrapper, begin, k, simplitig, left_extensions);
+        simplitigs.append_codes(simplitig.data(), simplitig.size());
     }
+    simplitigs.shrink_to_fit();
     return simplitigs;
 }
