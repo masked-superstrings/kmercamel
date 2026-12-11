@@ -3,6 +3,11 @@
 
 #include "kmer_types.h"
 
+#include <algorithm>
+#include <random>
+#include <set>
+#include <sstream>
+
 #include "gtest/gtest.h"
 
 namespace {
@@ -64,6 +69,179 @@ namespace {
             EXPECT_EQ(t.wantJoins, joins.str());
             EXPECT_EQ(t.wantAbundances, abundances_out.str());
             EXPECT_EQ(t.wantSuperstring.size() - 1, length);
+        }
+    }
+
+    /// Decode the unitigs from a BMS archive in a straightforward way (with the given abundances, if not empty).
+    std::string DecodeBMSForTest(const std::string &superstring, const std::string &mask, const std::string &joins,
+                                 const std::vector<std::string> &abundances, int k) {
+        std::string result;
+        size_t count = 0;
+        size_t start = std::string::npos;
+        for (size_t i = 0; i <= mask.size(); ++i) {
+            bool one = i < mask.size() && mask[i] == '1';
+            if (start != std::string::npos && (!one || joins[i] == '1')) {
+                result += superstring.substr(start, i + k - 1 - start) + "\n";
+                start = std::string::npos;
+            }
+            if (one && start == std::string::npos) {
+                start = i;
+                result += ">" + std::to_string(count) + (abundances.empty() ? "" : " ka:f:" + abundances[count]) + "\n";
+                ++count;
+            }
+        }
+        return result;
+    }
+
+    std::string BMSToUnitigsForTest(const std::string &superstring, const std::string &mask, const std::string &joins,
+                                    const std::string *abundances, int k, size_t block_size = size_t(1) << 20) {
+        std::istringstream superstringf(superstring), maskf(mask), joinsf(joins);
+        std::istringstream abundancesf(abundances == nullptr ? "" : *abundances);
+        std::ostringstream of;
+        BMSToUnitigs(superstringf, maskf, joinsf, abundances == nullptr ? nullptr : &abundancesf, k, of, block_size);
+        return of.str();
+    }
+
+    TEST(BMS, BMSToUnitigs) {
+        struct TestCase {
+            std::string superstring, mask, joins, abundances;
+            int k;
+            std::string want;
+        };
+        std::vector<TestCase> tests = {
+                // TAC -> ACG by overlap 2 and ACG -> GGC by overlap 1.
+                {"TACGGC\n", "110100\n", "010000\n", "20\n10\n30\n", 3,
+                 ">0 ka:f:2.0\nTAC\n>1 ka:f:1.0\nACG\n>2 ka:f:3.0\nGGC\n"},
+                {"TACG\n", "1100\n", "0000\n", "10", 3, ">0 ka:f:1.0\nTACG\n"},
+                {"AAACCC\n", "100100\n", "000000\n", "36\n\n  -5 \n", 3, ">0 ka:f:3.6\nAAA\n>1 ka:f:-0.5\nCCC\n"},
+                // Without the line ends, with the Windows ones, and with other lines behind the first one.
+                {"ACGT", "1111", "0101", "1 2\t3", 1,
+                 ">0 ka:f:0.1\nA\n>1 ka:f:0.2\nCG\n>2 ka:f:0.3\nT\n"},
+                {"ACGT\r\n", "1111\r\n", "0101\r\n", "1\r\n2\r\n3\r\n", 1,
+                 ">0 ka:f:0.1\nA\n>1 ka:f:0.2\nCG\n>2 ka:f:0.3\nT\n"},
+                {"ACGT\nAAAA\n", "1100\n1111\n", "0000\n1111\n", "123456789012345678\n", 3,
+                 ">0 ka:f:12345678901234567.8\nACGT\n"},
+                // An empty archive.
+                {"\n", "\n", "\n", "", 31, ""},
+                // The case of the mask is not checked.
+                {"acgt\n", "1100\n", "0000\n", "0\n", 3, ">0 ka:f:0.0\nacgt\n"},
+        };
+        for (auto &t : tests) {
+            for (size_t block_size : {1, 2, 3, 5, 1 << 20}) {
+                EXPECT_EQ(t.want, BMSToUnitigsForTest(t.superstring, t.mask, t.joins, &t.abundances, t.k, block_size))
+                    << t.superstring << " " << block_size;
+            }
+        }
+        // Without abundances.
+        EXPECT_EQ(">0\nTAC\n>1\nACG\n>2\nGGC\n", BMSToUnitigsForTest("TACGGC\n", "110100\n", "010000\n", nullptr, 3));
+    }
+
+    TEST(BMS, BMSToUnitigsRandom) {
+        std::mt19937 generator(42);
+        for (int test = 0; test < 2000; ++test) {
+            int k = 1 + generator() % 12;
+            size_t length = generator() % 120;
+            // Mostly ones in the mask to get also long unitigs; the archive is not valid in general.
+            int ones = generator() % 11;
+            std::string superstring, mask, joins;
+            for (size_t i = 0; i < length; ++i) {
+                superstring += "ACGT"[generator() % 4];
+                mask += (int)(generator() % 10) < ones ? '1' : '0';
+                joins += generator() % 4 == 0 ? '1' : '0';
+            }
+            std::vector<std::string> abundances;
+            std::string abundances_text;
+            for (size_t i = 0; i < length; ++i) {
+                int64_t abundance = generator() % 100000;
+                abundances_text += std::to_string(abundance) + "\n";
+            }
+            std::string decoded = DecodeBMSForTest(superstring, mask, joins, abundances, k);
+            size_t unitigs = std::count(decoded.begin(), decoded.end(), '>');
+            std::istringstream numbers(abundances_text);
+            std::string line;
+            abundances_text.clear();
+            for (size_t i = 0; i < unitigs && std::getline(numbers, line); ++i) {
+                int64_t value = std::stoll(line);
+                abundances.push_back(std::to_string(value / 10) + "." + std::to_string(value % 10));
+                abundances_text += line + "\n";
+            }
+            std::string want = DecodeBMSForTest(superstring, mask, joins, abundances, k);
+            for (size_t block_size : {(size_t)1 + generator() % 4, (size_t)5 + generator() % 30, size_t(1) << 20}) {
+                ASSERT_EQ(want, BMSToUnitigsForTest(superstring + "\n", mask + "\n", joins + "\n", &abundances_text, k, block_size))
+                    << "k=" << k << " superstring=" << superstring << " mask=" << mask << " joins=" << joins << " block=" << block_size;
+                ASSERT_EQ(DecodeBMSForTest(superstring, mask, joins, {}, k),
+                          BMSToUnitigsForTest(superstring, mask, joins, nullptr, k, block_size));
+            }
+        }
+    }
+
+    TEST(BMS, BMSToUnitigsRoundTrip) {
+        // Decoding the BMS archive of unitigs gives the unitigs (in the order of the superstring).
+        std::mt19937 generator(7);
+        for (int test = 0; test < 200; ++test) {
+            int k = 2 + generator() % 6;
+            bool complements = generator() % 2;
+            std::vector<std::string> input;
+            // Simplitigs of random k-mers suffice, as only distinct k-mers are needed.
+            std::set<std::string> seen;
+            size_t count = 1 + generator() % 40;
+            for (size_t i = 0; i < count; ++i) {
+                std::string kmer;
+                for (int j = 0; j < k; ++j) kmer += "ACGT"[generator() % 4];
+                std::string reverse = kmer;
+                std::reverse(reverse.begin(), reverse.end());
+                for (char &c : reverse) c = c == 'A' ? 'T' : c == 'C' ? 'G' : c == 'G' ? 'C' : 'A';
+                if (seen.count(kmer) || (complements && seen.count(reverse))) continue;
+                seen.insert(kmer);
+                input.push_back(kmer);
+            }
+            PackedSequences unitigs = simplitigs_from_strings(input);
+            RawVector<int64_t> abundances;
+            for (size_t i = 0; i < input.size(); ++i) abundances.push_back(10 * (int64_t)i);
+            std::stringstream superstring, mask, joins, abundances_out;
+            BMS(unitigs, k, complements, superstring, mask, joins, &abundances, &abundances_out);
+            std::ostringstream decoded;
+            size_t decoded_count = BMSToUnitigs(superstring, mask, joins, &abundances_out, k, decoded, 3);
+            ASSERT_EQ(input.size(), decoded_count);
+            std::istringstream lines(decoded.str());
+            std::string header, sequence;
+            std::set<size_t> indices;
+            for (size_t i = 0; i < decoded_count; ++i) {
+                ASSERT_TRUE(std::getline(lines, header) && std::getline(lines, sequence));
+                // The abundance is the index of the unitig in the input.
+                std::string prefix = ">" + std::to_string(i) + " ka:f:";
+                ASSERT_EQ(prefix, header.substr(0, prefix.size()));
+                size_t index = std::stoul(header.substr(prefix.size()));
+                ASSERT_EQ(header.substr(header.size() - 2), ".0");
+                ASSERT_LT(index, input.size());
+                indices.insert(index);
+                if (sequence != input[index]) {
+                    std::string reverse = sequence;
+                    std::reverse(reverse.begin(), reverse.end());
+                    for (char &c : reverse) c = c == 'A' ? 'T' : c == 'C' ? 'G' : c == 'G' ? 'C' : 'A';
+                    ASSERT_TRUE(complements);
+                    ASSERT_EQ(input[index], reverse);
+                }
+            }
+            ASSERT_EQ(input.size(), indices.size());
+        }
+    }
+
+    TEST(BMS, BMSToUnitigsErrors) {
+        std::string abundances = "1\n2\n";
+        // Different lengths.
+        EXPECT_THROW(BMSToUnitigsForTest("ACG\n", "1000\n", "0000\n", nullptr, 3), std::invalid_argument);
+        EXPECT_THROW(BMSToUnitigsForTest("ACGTA\n", "1000\n", "0000\n", nullptr, 3), std::invalid_argument);
+        EXPECT_THROW(BMSToUnitigsForTest("ACGT\n", "1000\n", "000\n", nullptr, 3), std::invalid_argument);
+        EXPECT_THROW(BMSToUnitigsForTest("ACGT\n", "1000\n", "00000\n", nullptr, 3), std::invalid_argument);
+        EXPECT_THROW(BMSToUnitigsForTest("ACGT\n", "100\n", "0000\n", nullptr, 3), std::invalid_argument);
+        // The number of abundances is not the number of unitigs.
+        EXPECT_NO_THROW(BMSToUnitigsForTest("AAACCC\n", "100100\n", "000000\n", &abundances, 3));
+        EXPECT_THROW(BMSToUnitigsForTest("AAAC\n", "1000\n", "0000\n", &abundances, 3), std::invalid_argument);
+        EXPECT_THROW(BMSToUnitigsForTest("AAACCCGGG\n", "100100100\n", "000000000\n", &abundances, 3), std::invalid_argument);
+        // Invalid abundances.
+        for (std::string invalid : {"1.5\n", "x\n", "-\n", "1x\n", "1234567890123456789\n"}) {
+            EXPECT_THROW(BMSToUnitigsForTest("AAAC\n", "1000\n", "0000\n", &invalid, 3), std::invalid_argument) << invalid;
         }
     }
 }

@@ -37,6 +37,7 @@ int usage() {
     std::cerr << "    spss2ms    - Compute masked superstring corresponding to (r)SPSS." << std::endl;
     std::cerr << "    lowerbound - Compute the lower bound on masked superstring size of a k-mer set." << std::endl;
     std::cerr << "    bms        - Compute the BMS archive (superstring, mask, unitig joins, abundances) from unitigs." << std::endl;
+    std::cerr << "    bms2unitigs - Decode the unitigs (and abundances) from a BMS archive." << std::endl;
     std::cerr << std::endl;
     return 1;
 }
@@ -48,6 +49,8 @@ int usage_subcommand(std::string subcommand) {
     std::cerr << " <fasta>";
     else if (subcommand == "bms")
     std::cerr << " <unitigs.fa>";
+    else if (subcommand == "bms2unitigs")
+    std::cerr << " <prefix>";
     else if (subcommand != "mssep2ms")
     std::cerr << " <ms>";
 
@@ -68,7 +71,12 @@ int usage_subcommand(std::string subcommand) {
     std::cerr << "  -A       - output also unitig abundances (ka:f: or km:f: header tags) multiplied by 10" << std::endl;
     }
 
-    if (subcommand != "lowerbound" && subcommand != "ms2mssep" && subcommand != "bms")
+    if (subcommand == "bms2unitigs") {
+    std::cerr << "  -o FILE  - output file with the unitigs; default: PREFIX.unitigs.fa" << std::endl;
+    std::cerr << "  -A       - add the abundances from PREFIX.abundances to the headers (ka:f: tag)" << std::endl;
+    }
+
+    if (subcommand != "lowerbound" && subcommand != "ms2mssep" && subcommand != "bms" && subcommand != "bms2unitigs")
     std::cerr << "  -o FILE  - output for the (min-one) masked superstring; if not specified, printed to stdout" << std::endl;
     
     if (subcommand == "compute")
@@ -430,6 +438,89 @@ int camel_bms(int argc, char **argv) {
         for (size_t i = 0; i < extensions.size(); ++i) joined += (i ? "," : "") + extensions[i];
         return joined;
     }() + "}.");
+    return 0;
+}
+
+int camel_bms_to_unitigs(int argc, char **argv) {
+    std::string subcommand = "bms2unitigs";
+    std::string prefix;
+    if (argc > 1 && std::string(argv[argc - 1]) != "-h") {
+        prefix = argv[argc - 1];
+        argc--;
+    }
+    int k = 0;
+    bool input_abundances = false;
+    std::string output_path;
+    int opt;
+    try {
+        while ((opt = getopt(argc, argv, "k:o:Ah"))  != -1) {
+            switch(opt) {
+                case 'k':
+                    k = std::stoi(optarg);
+                    break;
+                case 'o':
+                    output_path = optarg;
+                    break;
+                case 'A':
+                    input_abundances = true;
+                    break;
+                case 'h':
+                    usage_subcommand(subcommand);
+                    return 0;
+                default:
+                    return usage_subcommand(subcommand);
+            }
+        }
+    } catch (std::invalid_argument&) {
+        return usage_subcommand(subcommand);
+    }
+    if (prefix.empty()) {
+        std::cerr << "Required positional parameter prefix of the BMS archive not set." << std::endl;
+        return usage_subcommand(subcommand);
+    }
+    if (k == 0) {
+        std::cerr << "Required parameter k not set." << std::endl;
+        return usage_subcommand(subcommand);
+    } else if (k < 0) {
+        std::cerr << "k must be positive." << std::endl;
+        return usage_subcommand(subcommand);
+    } else if (k > MAX_K) {
+        std::cerr << "k > " << MAX_K << " not supported." << std::endl;
+        return usage_subcommand(subcommand);
+    }
+    if (output_path.empty()) output_path = prefix + ".unitigs.fa";
+
+    std::vector<std::string> extensions = {"superstr", "mask", "joins"};
+    if (input_abundances) extensions.push_back("abundances");
+    std::vector<std::ifstream> inputs(extensions.size());
+    for (size_t i = 0; i < extensions.size(); ++i) {
+        std::string input_path = prefix + "." + extensions[i];
+        inputs[i].open(input_path);
+        if (!inputs[i]) {
+            std::cerr << "Cannot open input file '" << input_path << "'." << std::endl;
+            return 1;
+        }
+    }
+    std::ofstream output(output_path);
+    if (!output) {
+        std::cerr << "Cannot open output file '" << output_path << "'." << std::endl;
+        return 1;
+    }
+
+    WriteLog("Started decoding unitigs from BMS '" + prefix + "'.");
+    size_t unitigs;
+    try {
+        unitigs = BMSToUnitigs(inputs[0], inputs[1], inputs[2], input_abundances ? &inputs[3] : nullptr, k, output);
+    } catch (std::exception &e) {
+        std::cerr << "Error decoding BMS '" << prefix << "': " << e.what() << std::endl;
+        return 1;
+    }
+    output.close();
+    if (!output) {
+        std::cerr << "Failed to write output file '" << output_path << "'." << std::endl;
+        return 1;
+    }
+    WriteLog("Finished decoding " + std::to_string(unitigs) + " unitigs to '" + output_path + "'.");
     return 0;
 }
 
@@ -804,6 +895,8 @@ int run(int argc, char **argv) {
         return camel_spss_to_ms(argc - 1, argv + 1);
     } else if (std::string(argv[1]) == "bms") {
         return camel_bms(argc - 1, argv + 1);
+    } else if (std::string(argv[1]) == "bms2unitigs") {
+        return camel_bms_to_unitigs(argc - 1, argv + 1);
     } else {
         std::cerr << "Command '" << argv[1] << "' not recognized." << std::endl;
         return usage(); 

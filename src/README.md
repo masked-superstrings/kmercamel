@@ -59,6 +59,8 @@ The same computation directly from *k*-mers (`global_sparse.h`) is no longer use
 as the algorithm above is efficient also for simplitigs consisting of single *k*-mers.
 
 The BMS storage format (`bms` subcommand) is implemented in the `bms.h` file. It runs the global greedy on the input unitigs and, while traversing the resulting Hamiltonian path, records the unitig joins by `(k-1)`-overlaps and the order of unitigs (for abundances).
+The `bms2unitigs` subcommand (`BMSToUnitigs` in `bms.h`) decodes the unitigs by reading the superstring, the mask, and the joins in blocks at the same time,
+keeping only the `k-1` characters of the superstring behind the current block; the ends of the unitigs are found by comparing eight characters of the mask and the joins at once.
 The archives can be checked by `tests/bms_verify.cpp` (built by `make bms_verify`), which decodes the unitigs from an archive, compares them with the input,
 and checks that their order and overlaps can be produced by the greedy algorithm.
 

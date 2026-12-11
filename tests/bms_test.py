@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CLI regression tests for kmercamel bms; run after make kmercamel."""
+"""CLI regression tests for kmercamel bms and bms2unitigs; run after make kmercamel."""
 import pathlib
 import subprocess
 import tempfile
@@ -30,7 +30,18 @@ def decode(superstring, mask, joins, k):
     return unitigs
 
 
+def parse_fasta(text):
+    """Return the list of (header, sequence) of a FASTA file with one line per sequence."""
+    lines = text.splitlines()
+    assert len(lines) % 2 == 0 and all(line.startswith('>') for line in lines[::2]), text
+    return [(header[1:], sequence) for header, sequence in zip(lines[::2], lines[1::2])]
+
+
 class BMSTest(unittest.TestCase):
+    def run_bms2unitigs(self, prefix, k, extra_args=()):
+        return subprocess.run([str(BINARY), 'bms2unitigs', '-k', str(k), *extra_args, str(prefix)],
+                              capture_output=True, text=True)
+
     def run_bms(self, directory, k, sequences, extra_args=(), headers=None, name='unitigs.fa'):
         fasta = directory / name
         if headers is None:
@@ -78,6 +89,17 @@ class BMSTest(unittest.TestCase):
                     if len(expected) == len(sequences):
                         self.assertEqual([expected[normalize(s)] for s in recovered], abundances)
 
+                    # bms2unitigs decodes the same unitigs, in the same order, with the abundances.
+                    result = self.run_bms2unitigs(directory / 'unitigs', k, ['-A'])
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(parse_fasta((directory / 'unitigs.unitigs.fa').read_text()),
+                                     [(f'{i} ka:f:{int(a) // 10}.{int(a) % 10}', s)
+                                      for i, (a, s) in enumerate(zip(abundances, recovered))])
+                    result = self.run_bms2unitigs(directory / 'unitigs', k)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(parse_fasta((directory / 'unitigs.unitigs.fa').read_text()),
+                                     [(str(i), s) for i, s in enumerate(recovered)])
+
                     # The superstring and mask are those of compute -S.
                     compute_args = [str(BINARY), 'compute', '-k', str(k), '-S'] + ([] if complements else ['-u'])
                     ms = ''.join(subprocess.run(compute_args + [str(directory / 'unitigs.fa')], capture_output=True,
@@ -123,6 +145,53 @@ class BMSTest(unittest.TestCase):
             result = self.run_bms(directory, 3, ['ACGT'], ['-o', '/dev/null/out'])
             self.assertNotEqual(result.returncode, 0)
             self.assertIn('Cannot open output file', result.stderr)
+
+    def test_bms2unitigs_output_names(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = pathlib.Path(directory)
+            result = self.run_bms(directory, 3, ['TACG', 'GGC'], ['-A'], name='data.fasta')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            result = self.run_bms2unitigs(directory / 'data', 3)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((directory / 'data.unitigs.fa').exists())
+            result = self.run_bms2unitigs(directory / 'data', 3, ['-A', '-o', str(directory / 'out.fa')])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(sorted(s for _, s in parse_fasta((directory / 'out.fa').read_text())), ['GGC', 'TACG'])
+            self.assertEqual(sorted(p.name for p in directory.iterdir()),
+                             ['data.abundances', 'data.fasta', 'data.joins', 'data.mask', 'data.superstr',
+                              'data.unitigs.fa', 'out.fa'])
+
+    def test_bms2unitigs_errors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = pathlib.Path(directory)
+            prefix = directory / 'unitigs'
+            result = self.run_bms(directory, 3, ['TACG', 'GGC'])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            # Missing abundances with -A; no output is created.
+            result = self.run_bms2unitigs(prefix, 3, ['-A'])
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('Cannot open input file', result.stderr)
+            self.assertIn('unitigs.abundances', result.stderr)
+            self.assertFalse((directory / 'unitigs.unitigs.fa').exists())
+            # Missing archive.
+            result = self.run_bms2unitigs(directory / 'missing', 3)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('Cannot open input file', result.stderr)
+            # Wrong number of abundances.
+            for abundances in ['10\n', '10\n20\n30\n']:
+                (directory / 'unitigs.abundances').write_text(abundances)
+                result = self.run_bms2unitigs(prefix, 3, ['-A'])
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('abundances than unitigs', result.stderr)
+            # Different lengths of the components.
+            (directory / 'unitigs.joins').write_text('0\n')
+            result = self.run_bms2unitigs(prefix, 3)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('different lengths', result.stderr)
+            # Missing k and the unsupported -u.
+            for args in [['bms2unitigs', str(prefix)], ['bms2unitigs', '-k', '3', '-u', str(prefix)]]:
+                result = subprocess.run([str(BINARY), *args], capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
 
     def test_compute_has_no_alignment_option(self):
         result = subprocess.run([str(BINARY), 'compute', '-k', '3', '-S', '-A', 'x', 'unused.fa'], capture_output=True, text=True)

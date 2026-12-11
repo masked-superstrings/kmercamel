@@ -95,6 +95,14 @@ The input is assumed to consist of unitigs, but this is not checked. The four ou
 
 To decode the unitigs, split S into the maximal runs of ones in M, extend each run by the next `k-1` characters of S, and split these simplitigs at the ones in J (each piece again extended by `k-1` characters).
 The unitigs may be reordered and reverse complemented (use `-u` to preserve orientation).
+The `bms2unitigs` subcommand does this in a single pass over the archive:
+```
+kmercamel bms2unitigs -k 31 -A unitigs     # Creates unitigs.unitigs.fa from unitigs.{superstr,mask,joins,abundances}
+```
+The unitigs are output in the order and orientation in which they appear in S, numbered from 0 in the headers (`>0`, `>1`, ...).
+With `-A`, the headers also contain the abundances divided by 10 in the `ka:f:` tag (e.g., `>0 ka:f:3.6`).
+Use `-o FILE` to choose another output file.
+The archive is not checked to be valid (e.g., that M is the min-one mask), only that S, M, and J have the same length and that there are as many abundances as unitigs.
 The output files are named after the input with `.gz` and `.fa`/`.fasta`/`.fna` removed; use `-o PREFIX` to choose another prefix.
 The input may be gzipped or read from the standard input (`-`); e.g., for unitigs compressed by zstd, use `zstd -dc unitigs.fa.zst | kmercamel bms -k 31 -o unitigs -`.
 
@@ -152,6 +160,7 @@ Compute the BMS archive from unitigs (see [above](#bms-archives-of-unitigs)):
 ```
 kmercamel bms -k 31 unitigs.fa                # Superstring, mask, and unitig joins
 kmercamel bms -k 31 -A -o out unitigs.fa.gz   # Also abundances; output to out.superstr, out.mask, out.joins, out.abundances
+kmercamel bms2unitigs -k 31 -A out            # Decode the unitigs with abundances from the archive to out.unitigs.fa
 ```
 
 To view all options for a particular subcommand, run `kmercamel <subcommand> -h`.
@@ -192,7 +201,7 @@ To run it on another dataset, see the [verification script](./verify.py).
 
 You can run the C++ unittests by `make cpptest`.
 
-The `bms` subcommand is tested by `make bmstest`, which runs `python3 tests/bms_test.py` and checks BMS archives of simplitigs for several $k$ by `bms_verify`.
+The `bms` and `bms2unitigs` subcommands are tested by `make bmstest`, which runs `python3 tests/bms_test.py`, checks BMS archives of simplitigs for several $k$ by `bms_verify`, and checks that `bms2unitigs` decodes the input simplitigs from them.
 This checker (`tests/bms_verify.cpp`, built by `make bms_verify`) decodes the unitigs from an archive, compares them with the input, and verifies that the superstring
 can be produced by the greedy algorithm; run it as `./bms_verify -k 31 unitigs.fa PREFIX` (with `-u` for archives computed with `-u`).
 

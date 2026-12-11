@@ -18,7 +18,8 @@ all: kmercamel
 test: cpptest bmstest verify
 
 # Besides the tests of the command line, check on simplitigs for several k that the BMS archives contain a greedy
-# superstring of the input (by a checker which is independent of the implementation of the greedy algorithm).
+# superstring of the input (by a checker which is independent of the implementation of the greedy algorithm),
+# and that bms2unitigs decodes the input simplitigs from the archives computed with -u (which keep their orientation).
 bmstest: kmercamel bms_verify
 	python3 $(TESTS)/bms_test.py
 	mkdir -p bin
@@ -27,7 +28,11 @@ bmstest: kmercamel bms_verify
 		./kmercamel bms -k $$k -o bin/bms-k$$k bin/spss-k$$k.fa 2> /dev/null && \
 		./bms_verify -k $$k bin/spss-k$$k.fa bin/bms-k$$k && \
 		./kmercamel bms -k $$k -u -o bin/bms-k$${k}u bin/spss-k$$k.fa 2> /dev/null && \
-		./bms_verify -k $$k -u bin/spss-k$$k.fa bin/bms-k$${k}u || exit 1; \
+		./bms_verify -k $$k -u bin/spss-k$$k.fa bin/bms-k$${k}u && \
+		./kmercamel bms2unitigs -k $$k bin/bms-k$${k}u 2> /dev/null && \
+		grep -v '^>' bin/spss-k$$k.fa | LC_ALL=C sort > bin/spss-k$$k.sorted && \
+		grep -v '^>' bin/bms-k$${k}u.unitigs.fa | LC_ALL=C sort | cmp - bin/spss-k$$k.sorted && \
+		echo "bms2unitigs: the decoded unitigs are the input ones for k=$$k" || exit 1; \
 	done
 
 bms_verify: $(TESTS)/bms_verify.cpp $(TESTS)/greedy_verifier.h $(SRC)/kseq.h
