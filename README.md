@@ -93,19 +93,19 @@ The input is assumed to consist of unitigs, but this is not checked. The four ou
 - `.joins`: a single line J of `0`/`1` characters of the same length; `J[i] = 1` iff a unitig starts at position `i` and is merged with the previous unitig by a `(k-1)`-overlap,
 - `.abundances` (only with `-A`): the abundance of each unitig multiplied by 10 and rounded, one per line, in the order in which the unitigs appear in S. The abundance is read from the `ka:f:` header tag (Logan) or, if absent, the `km:f:` tag (BCALM).
 
+The output files are named after the input with `.gz` and `.fa`/`.fasta`/`.fna` removed; use `-o PREFIX` to choose another prefix.
+The input may be gzipped or read from the standard input (`-`); e.g., for unitigs compressed by zstd, use `zstd -dc unitigs.fa.zst | kmercamel bms -k 31 -o unitigs -`.
+
 To decode the unitigs, split S into the maximal runs of ones in M, extend each run by the next `k-1` characters of S, and split these simplitigs at the ones in J (each piece again extended by `k-1` characters).
 The unitigs may be reordered and reverse complemented (use `-u` to preserve orientation).
 The `bms2unitigs` subcommand does this in a single pass over the archive:
 ```
-kmercamel bms2unitigs -k 31 -A unitigs     # Creates unitigs.unitigs.fa from unitigs.{superstr,mask,joins,abundances}
+kmercamel bms2unitigs -k 31 -A bms     # Creates bms.unitigs.fa from bms.{superstr,mask,joins,abundances}
 ```
 The unitigs are output in the order and orientation in which they appear in S, numbered from 0 in the headers (`>0`, `>1`, ...).
 With `-A`, the headers also contain the abundances divided by 10 in the `ka:f:` tag (e.g., `>0 ka:f:3.6`).
 Use `-o FILE` to choose another output file.
 The archive is not checked to be valid (e.g., that M is the min-one mask), only that S, M, and J have the same length and that there are as many abundances as unitigs.
-The output files are named after the input with `.gz` and `.fa`/`.fasta`/`.fna` removed; use `-o PREFIX` to choose another prefix.
-The input may be gzipped or read from the standard input (`-`); e.g., for unitigs compressed by zstd, use `zstd -dc unitigs.fa.zst | kmercamel bms -k 31 -o unitigs -`.
-
 
 ### k-mer set indexing
 
