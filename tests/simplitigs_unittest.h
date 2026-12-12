@@ -1,160 +1,139 @@
 #pragma once
 #include "../src/simplitigs.h"
 
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
 
 #include "kmer_types.h"
 
 #include "gtest/gtest.h"
 typedef unsigned char byte;
 namespace {
-    TEST(Simplitigs, SimplitigReverseComplement) {
-        struct TestCase {
-            simplitig_t input;
-            simplitig_t want_result;
-        };
-        std::vector<TestCase> tests = {
-                {
-                        {0, 0, 1, 0, 1, 0, 0, 1}, // AGGC
-                        {1, 0, 0, 1, 0, 1, 1, 1}, // GCCT
-                },
-                {
-                        {0, 0, 1, 1, 1, 0}, // ATG
-                        {0, 1, 0, 0, 1, 1}, // CAT
-                },
-        };
-
-        for (auto t : tests) {
-            simplitig_t got_result = simplitig_reverse_complement(t.input);
-
-            EXPECT_EQ(t.want_result, got_result);
-        }
+    /// Return the reverse complement of the nucleotides encoded as 0 to 3.
+    std::vector<uint8_t> codes_reverse_complement(const std::vector<uint8_t> &codes) {
+        std::vector<uint8_t> result(codes.rbegin(), codes.rend());
+        for (uint8_t &code : result) code = 3 - code;
+        return result;
     }
-    
-    TEST(Simplitigs, SimplitigAtIndex) {
-        struct TestCase {
-            simplitig_t simplitig;
-            size_t index;
-            char want_result;
-        };
-        std::vector<TestCase> tests = {
-                {
-                        {0, 0, 1, 0, 1, 0, 0, 1}, // AGGC
-                        0, 'A'
-                },
-                {
-                        {0, 0, 1, 0, 1, 0, 0, 1}, // AGGC
-                        1, 'G'
-                },
-                {
-                        {0, 0, 1, 0, 1, 0, 0, 1}, // AGGC
-                        2, 'G'
-                },
-                {
-                        {0, 0, 1, 0, 1, 0, 0, 1}, // AGGC
-                        3, 'C'
-                },
-                {
-                        {0, 0, 1, 1, 1, 0}, // ATG
-                        1, 'T'
-                },
-        };
 
-        for (auto t : tests) {
-            char got_result = simplitig_at_index(t.simplitig, t.index);
+    std::vector<uint8_t> codes_from_string(const std::string &sequence) {
+        std::vector<uint8_t> codes;
+        for (char c : sequence) codes.push_back(nucleotideToInt[(uint8_t)c]);
+        return codes;
+    }
 
-            EXPECT_EQ(t.want_result, got_result);
-        }
+    std::vector<std::string> simplitigs_to_strings(const PackedSequences &simplitigs) {
+        std::vector<std::string> result;
+        for (size_t i = 0; i < simplitigs.size(); ++i) result.push_back(simplitigs.to_string(i));
+        return result;
+    }
+
+    TEST(Simplitigs, SimplitigsFromStrings) {
+        std::vector<std::string> strings = {"AGGC", "ATG", "A"};
+        PackedSequences simplitigs = simplitigs_from_strings(strings);
+        EXPECT_EQ(strings, simplitigs_to_strings(simplitigs));
+        EXPECT_THROW(simplitigs_from_strings({"ACGT", "ANT"}), std::invalid_argument);
     }
 
     TEST(Simplitigs, KmersInSimplitig) {
         struct TestCase {
-            simplitig_t simplitig;
+            std::string simplitig;
             int k;
             size_t want_result;
         };
         std::vector<TestCase> tests = {
-                {
-                        {0, 0, 1, 0, 1, 0, 0, 1}, // AGGC
-                        1, 4
-                },
-                {
-                        {0, 0, 1, 0, 1, 0, 0, 1}, // AGGC
-                        2, 3
-                },
-                {
-                        {0, 0, 1, 0, 1, 0, 0, 1}, // AGGC
-                        3, 2
-                },
-                {
-                        {0, 0, 1, 0, 1, 0, 0, 1}, // AGGC
-                        4, 1
-                },
-                {
-                        {0, 0, 1, 1, 1, 0}, // ATG
-                        2, 2
-                },
+                {"AGGC", 1, 4},
+                {"AGGC", 2, 3},
+                {"AGGC", 3, 2},
+                {"AGGC", 4, 1},
+                {"ATG", 2, 2},
         };
 
         for (auto t : tests) {
-            size_t got_result = kmers_in_simplitig(t.simplitig, t.k);
+            PackedSequences simplitigs = simplitigs_from_strings({"ACGTAC", t.simplitig});
+
+            size_t got_result = kmers_in_simplitig(simplitigs, 1, t.k);
 
             EXPECT_EQ(t.want_result, got_result);
         }
     }
 
-    TEST(Simplitigs, KmerAtSimplitigIndex) {
+    TEST(Simplitigs, SimplitigsToKmerVec) {
         struct TestCase {
-            simplitig_t simplitig;
+            std::vector<std::string> simplitigs;
             int k;
-            size_t index;
-            kmer_t want_result;
+            std::vector<kmer_t> want_result;
         };
         std::vector<TestCase> tests = {
-                {
-                        {0, 0, 1, 0, 1, 0, 0, 1}, // AGGC
-                        2, 0, 0b0010,
-                },
-                {
-                        {0, 0, 1, 0, 1, 0, 0, 1}, // AGGC
-                        2, 1, 0b1010
-                },
-                {
-                        {0, 0, 1, 0, 1, 0, 0, 1}, // AGGC
-                        2, 2, 0b1001
-                },
-                {
-                        {0, 0, 1, 0, 1, 0, 0, 1}, // AGGC
-                        3, 1, 0b101001
-                },
-                {
-                        {0, 0, 1, 1, 1, 0}, // ATG
-                        3, 0, 0b001110
-                },
+                {{"AGGC"}, 2, {0b0010, 0b1010, 0b1001}},
+                {{"AGGC", "ATG"}, 3, {0b001010, 0b101001, 0b001110}},
+                {{"AGGC", "ATG"}, 4, {0b00101001}},
+                {{"ATG"}, 4, {}},
         };
 
         for (auto t : tests) {
-            kmer_t got_result = kmer_at_simplitig_index(kmer_t(0), t.simplitig, t.k, t.index);
+            PackedSequences simplitigs = simplitigs_from_strings(t.simplitigs);
+
+            auto got_result = simplitigs_to_kmer_vec(kmer_t(0), simplitigs, t.k, 4);
 
             EXPECT_EQ(t.want_result, got_result);
+
+            // The same k-mers as a set.
+            auto kmers = wrapper.kh_init_set();
+            fill_kmers(kmers, wrapper, kmer_t(0), simplitigs, t.k);
+            auto got_set = kMersToVec(kmers, kmer_t(0));
+            std::sort(got_set.begin(), got_set.end());
+            std::sort(t.want_result.begin(), t.want_result.end());
+            EXPECT_EQ(t.want_result, got_set);
+            wrapper.kh_destroy_set(kmers);
         }
     }
+
+#ifdef __unix__
+    TEST(Simplitigs, SimplitigsFromFasta) {
+        std::string path = (std::filesystem::temp_directory_path() / "kmercamel_simplitigs_test.fa").string();
+        {
+            std::ofstream out(path);
+            // Short sequences are skipped and the others are split at characters other than ACGT.
+            out << ">1\nACGTAC\n>2\nAC\n>3 multi-line\nACG\nTTT\n>4\nacgtNNACNTTTTNGGG\n>5\nNNN\n";
+        }
+        struct TestCase {
+            int k;
+            std::vector<std::string> want_result;
+        };
+        std::vector<TestCase> tests = {
+                {3, {"ACGTAC", "ACGTTT", "ACGT", "TTTT", "GGG"}},
+                {4, {"ACGTAC", "ACGTTT", "ACGT", "TTTT"}},
+                {5, {"ACGTAC", "ACGTTT"}},
+                {7, {}},
+        };
+
+        for (auto t : tests) {
+            auto got_result = simplitigs_from_fasta(path, t.k);
+
+            EXPECT_EQ(t.want_result, simplitigs_to_strings(got_result));
+        }
+        std::remove(path.c_str());
+    }
+#endif
 
     TEST(Local, NextSimplitig) {
         struct TestCase {
             std::vector<kmer_t> kmers;
             int k;
             bool complements;
-            simplitig_t want_simplitig;
+            std::string want_simplitig;
             // Sorted k-mers.
             std::vector<kmer_t> want_kmers;
         };
         std::vector<TestCase> tests = {
                 // {ACAA, AACA}
                 {{0b00010000,  0b00000100}, 4, false,
-                 simplitig_from_string("AACAA"), {},},
+                 "AACAA", {},},
                 // {ACAA, ATTT, TGTT, AAAT, TTGT, AACA}
                 {{0b00010000, 0b00000011, 0b00000100}, 4, true,
-                 simplitig_from_string("AACAA"), {0b00000011},},
+                 "AACAA", {0b00000011},},
         };
 
         for (auto &&t: tests) {
@@ -163,19 +142,20 @@ namespace {
             int ret;
             for (auto &&kmer : t.kmers) wrapper.kh_put_to_set(kmers, kmer, &ret);
 
-            simplitig_t got_simplitig;
-            if (t.complements) got_simplitig = next_simplitig<true>(kmers, wrapper, t.kmers.front(), t.k);
-            else got_simplitig = next_simplitig<false>(kmers, wrapper, t.kmers.front(), t.k);
+            std::vector<uint8_t> got_simplitig, working_space;
+            if (t.complements) next_simplitig<true>(kmers, wrapper, t.kmers.front(), t.k, got_simplitig, working_space);
+            else next_simplitig<false>(kmers, wrapper, t.kmers.front(), t.k, got_simplitig, working_space);
 
             auto remaining_kmers = kMersToVec(kmers, kmer_t(0));
             std::sort(remaining_kmers.begin(), remaining_kmers.end());
 
             EXPECT_EQ(t.want_kmers, remaining_kmers);
             // Check that a valid superstring was returned.
-            bool valid = t.want_simplitig == got_simplitig;
-            if (t.complements) valid |= simplitig_reverse_complement(t.want_simplitig) == got_simplitig;
+            auto want_simplitig = codes_from_string(t.want_simplitig);
+            bool valid = want_simplitig == got_simplitig;
+            if (t.complements) valid |= codes_reverse_complement(want_simplitig) == got_simplitig;
             if (!valid) {
-                EXPECT_EQ(t.want_simplitig, got_simplitig);
+                EXPECT_EQ(want_simplitig, got_simplitig);
             }
         }
     }
@@ -185,13 +165,13 @@ namespace {
             std::vector<kmer_t> kmers;
             int k;
             bool complements;
-            std::vector<simplitig_t> want_simplitigs;
+            std::vector<std::string> want_simplitigs;
         };
         std::vector<TestCase> tests = {
-                {{KMerToNumber(KMer{"GCT"}), KMerToNumber(KMer{"TAA"}), KMerToNumber(KMer{"AAA"})}, 3, false, {simplitig_from_string("GCT"), simplitig_from_string("TAAA")}},
-                {{KMerToNumber(KMer{"TAA"}), KMerToNumber(KMer{"AAA"}), KMerToNumber(KMer{"GCT"})}, 3, false, {simplitig_from_string("GCT"), simplitig_from_string("TAAA")}},
+                {{KMerToNumber(KMer{"GCT"}), KMerToNumber(KMer{"TAA"}), KMerToNumber(KMer{"AAA"})}, 3, false, {"GCT", "TAAA"}},
+                {{KMerToNumber(KMer{"TAA"}), KMerToNumber(KMer{"AAA"}), KMerToNumber(KMer{"GCT"})}, 3, false, {"GCT", "TAAA"}},
                 {{KMerToNumber(KMer{"TTTCTTTTTTTTTTTTTTTTTTTTTTTTTTG"}), KMerToNumber(KMer{"TTCTTTTTTTTTTTTTTTTTTTTTTTTTTGA"})}, 31, false,
-                 {simplitig_from_string("TTtcttttttttttttttttttttttttttga")}},
+                 {"TTTCTTTTTTTTTTTTTTTTTTTTTTTTTTGA"}},
         };
 
         for (auto t: tests) {
@@ -200,8 +180,8 @@ namespace {
             int ret;
             for (auto &&kmer : t.kmers) wrapper.kh_put_to_set(kmers, kmer, &ret);
 
-            auto got_result = get_simplitigs(kmers, wrapper, kmer_t(0), t.k, t.complements);
-            sort(got_result.begin(), got_result.end(), [](const simplitig_t &a, const simplitig_t &b) {return a.size() < b.size();});
+            auto got_result = simplitigs_to_strings(get_simplitigs(kmers, wrapper, kmer_t(0), t.k, t.complements));
+            sort(got_result.begin(), got_result.end(), [](const std::string &a, const std::string &b) {return a.size() < b.size();});
 
             EXPECT_EQ(t.want_simplitigs, got_result);
         }

@@ -10,44 +10,43 @@
 namespace {
     TEST(LowerBound, LowerBoundLength) {
         struct TestCase {
-            std::vector<simplitig_t> kMers;
+            std::vector<std::string> kMers;
             int k;
             bool complements;
             size_t wantResult;
         };
         std::vector<TestCase> tests = {
                 {
-                        {simplitig_from_string({"ACG"}), simplitig_from_string({"CGT"}), simplitig_from_string({"TAA"})},
+                        {"ACG", "CGT", "TAA"},
                         3, false, 5
                 },
                 {
-                        {simplitig_from_string({"ACGT"}), simplitig_from_string({"TAA"})},
+                        {"ACGT", "TAA"},
                         3, false, 5
                 },
                 {
-                        {simplitig_from_string({"AC"}), simplitig_from_string({"GG"})},
+                        {"AC", "GG"},
                         2, true, 3
                 },
                 {
-                        {simplitig_from_string({"AAACCC"}), simplitig_from_string({"CCCAAA"}), simplitig_from_string({"TGGGGT"})},
+                        {"AAACCC", "CCCAAA", "TGGGGT"},
                         6, false, 11
                 },
         };
 
         for (auto &t : tests) {
-            auto gotResult = LowerBoundLength(wrapper, kmer_t(0), t.kMers, t.k, t.complements);
+            auto gotResult = LowerBoundLength(simplitigs_from_strings(t.kMers), t.k, t.complements);
 
             ASSERT_EQ(t.wantResult, gotResult);
         }
     }
 
     TEST(LowerBound, LowerBoundLengthSparseMatchesDenseForSingletonSimplitigs) {
-        std::vector<simplitig_t> simplitigs = {
-                simplitig_from_string({"ACG"}), simplitig_from_string({"CGT"}), simplitig_from_string({"TAA"})};
+        PackedSequences simplitigs = simplitigs_from_strings({"ACG", "CGT", "TAA"});
         constexpr int k = 3;
         auto kMerVec = simplitigs_to_kmer_vec(kmer_t(0), simplitigs, k, 16);
         size_t sparse = LowerBoundLengthSparse(wrapper, kMerVec, k, false);
-        size_t dense = LowerBoundLength(wrapper, kmer_t(0), simplitigs, k, false);
+        size_t dense = LowerBoundLength(simplitigs, k, false);
         ASSERT_EQ(dense, sparse);
     }
 }

@@ -20,6 +20,7 @@
 #include "version.h"
 #include "masks.h"
 #include "lower_bound.h"
+#include "bms.h"
 
 int usage() {
     std::cerr << std::endl;
@@ -35,6 +36,8 @@ int usage() {
     std::cerr << "    ms2spss    - Compute rSPSS from a masked superstring (may be of much larger total length)." << std::endl;
     std::cerr << "    spss2ms    - Compute masked superstring corresponding to (r)SPSS." << std::endl;
     std::cerr << "    lowerbound - Compute the lower bound on masked superstring size of a k-mer set." << std::endl;
+    std::cerr << "    bms        - Compute the BMS archive (superstring, mask, unitig joins, abundances) from unitigs." << std::endl;
+    std::cerr << "    bms2unitigs - Decode the unitigs (and abundances) from a BMS archive." << std::endl;
     std::cerr << std::endl;
     return 1;
 }
@@ -44,6 +47,10 @@ int usage_subcommand(std::string subcommand) {
     std::cerr << "Usage:   kmercamel " << subcommand << " [options]";
     if (subcommand == "compute" || subcommand == "lowerbound" || subcommand == "spss2ms")
     std::cerr << " <fasta>";
+    else if (subcommand == "bms")
+    std::cerr << " <unitigs.fa>";
+    else if (subcommand == "bms2unitigs")
+    std::cerr << " <prefix>";
     else if (subcommand != "mssep2ms")
     std::cerr << " <ms>";
 
@@ -58,7 +65,18 @@ int usage_subcommand(std::string subcommand) {
     else if (subcommand == "maskopt")
     std::cerr << "  -t STR   - the target mask type to be run [max-one (default), min-one, min-run, approx-min-run]" << std::endl;
 
-    if (subcommand != "lowerbound" && subcommand != "ms2mssep")
+    if (subcommand == "bms") {
+    std::cerr << "  -o STR   - prefix of the output files PREFIX.superstr, PREFIX.mask, PREFIX.joins, PREFIX.abundances;" << std::endl;
+    std::cerr << "             default: the input path without .gz and .fa/.fasta/.fna extensions" << std::endl;
+    std::cerr << "  -A       - output also unitig abundances (ka:f: or km:f: header tags) multiplied by 10" << std::endl;
+    }
+
+    if (subcommand == "bms2unitigs") {
+    std::cerr << "  -o FILE  - output file with the unitigs; default: PREFIX.unitigs.fa" << std::endl;
+    std::cerr << "  -A       - add the abundances from PREFIX.abundances to the headers (ka:f: tag)" << std::endl;
+    }
+
+    if (subcommand != "lowerbound" && subcommand != "ms2mssep" && subcommand != "bms" && subcommand != "bms2unitigs")
     std::cerr << "  -o FILE  - output for the (min-one) masked superstring; if not specified, printed to stdout" << std::endl;
     
     if (subcommand == "compute")
@@ -71,7 +89,7 @@ int usage_subcommand(std::string subcommand) {
     if (subcommand == "compute")
     std::cerr << "  -d INT   - d_max for local-greedy; default 5" << std::endl;
 
-    if (subcommand == "compute" || subcommand == "maskopt" || subcommand == "lowerbound")
+    if (subcommand == "compute" || subcommand == "maskopt" || subcommand == "lowerbound" || subcommand == "bms")
     std::cerr << "  -u       - treat k-mer and its reverse complement as distinct" << std::endl;
     
     if (subcommand == "compute" || subcommand == "lowerbound")
@@ -91,7 +109,6 @@ int usage_subcommand(std::string subcommand) {
 }
 
 constexpr int MAX_K = 127;
-constexpr int SIMPLITIG_RATIO_THRESHOLD = 5;
 
 // For backward compatibility
 static std::string normalize_compute_algorithm(const std::string &algorithm) {
@@ -130,7 +147,8 @@ int kmercamel(kh_wrapper_t wrapper, kmer_t kmer_type, std::string path, int k, i
         return ret;
     }
 
-    if (!lower_bound) WriteLog("Started computation of a masked superstring from '" + path + "'.");
+    if (!lower_bound) WriteLog("Started computation of a masked superstring from '" + path +
+                              "' (starting from " + (assume_simplitigs ? "simplitigs" : "k-mers") + ").");
     else WriteLog("Started computation of a masked superstring length lower bound from '" + path + "'.");
 
     /* Handle streaming algorithm separately. */
@@ -144,7 +162,6 @@ int kmercamel(kh_wrapper_t wrapper, kmer_t kmer_type, std::string path, int k, i
     else if (algorithm == "greedy" || algorithm == "local-greedy") {
 
         auto *kMers = wrapper.kh_init_set();
-        size_t kmer_count;
         if (!assume_simplitigs) {
             if (min_frequency == 1) {
                 ReadKMers(kMers, wrapper, kmer_type, path, k, complements);
@@ -156,30 +173,30 @@ int kmercamel(kh_wrapper_t wrapper, kmer_t kmer_type, std::string path, int k, i
                 std::cerr << "Path '" << path << "' contains no k-mers. Make sure that your file is a FASTA or gzipped FASTA." << std::endl;
                 return usage_subcommand("compute");
             }
-            kmer_count = kh_size(kMers);
-            WriteLog("Finished collecting k-mers: " + std::to_string(kmer_count) + " " + std::to_string(k) + "-mers.");
+            WriteLog("Finished collecting k-mers: " + std::to_string(kh_size(kMers)) + " " + std::to_string(k) + "-mers.");
         }
         
         d_max = std::min(k - 1, d_max);
         if (!lower_bound) WriteName(path, algorithm, k, false, !complements, *of);
         if (maskf != nullptr) WriteName(path, algorithm, k, true, !complements, *maskf);
         if (algorithm == "greedy") {
-            std::vector<simplitig_t> simplitigs;
+            PackedSequences simplitigs;
             if (!assume_simplitigs) {
                 simplitigs = get_simplitigs(kMers, wrapper, kmer_type, k, complements);
                 wrapper.kh_destroy_set(kMers);
             } else {
-                simplitigs = simplitigs_from_fasta(path);
+                wrapper.kh_destroy_set(kMers);
+                simplitigs = simplitigs_from_fasta(path, k);
+                if (simplitigs.empty()) {
+                    std::cerr << "Path '" << path << "' contains no k-mers. Make sure that your file is a FASTA or gzipped FASTA." << std::endl;
+                    return usage_subcommand(lower_bound ? "lowerbound" : "compute");
+                }
             }
-            WriteLog("Finished 1. part: simplitigs (" + std::to_string(simplitigs.size()) + " simplitigs).");
-            if (!assume_simplitigs && simplitigs.size() * SIMPLITIG_RATIO_THRESHOLD >= kmer_count) {
-               WriteLog("2. part: Number of simplitigs over threshold, computing directly from k-mers.");
-               auto kMerVec = simplitigs_to_kmer_vec(kmer_type, simplitigs, k, kmer_count);
-               PartialPreSort(kMerVec, k);
-               if (!lower_bound) GlobalSparse(wrapper, kMerVec, *of, maskf, k, complements);
-               else std::cout << LowerBoundLengthSparse(wrapper, kMerVec, k, complements);
-            }
-            else if (lower_bound) std::cout << LowerBoundLength(wrapper, kmer_type, simplitigs, k, complements);
+            WriteLog("Finished 1. part: simplitigs (" + std::to_string(simplitigs.size()) +
+                     " simplitigs, l=" + std::to_string(simplitigs.total_length()) + ").");
+            // The greedy algorithm on simplitigs is efficient even if most of them are isolated k-mers,
+            // so there is no need to compute directly from k-mers (GlobalSparse) in such a case.
+            if (lower_bound) std::cout << LowerBoundLength(simplitigs, k, complements);
             else Global(wrapper, kmer_type, simplitigs, *of, maskf, k, complements);
         } else {
             Local(kMers, wrapper, kmer_type, *of, k, d_max, complements);
@@ -313,6 +330,201 @@ int camel_compute(int argc, char **argv) {
     } else {
         return kmercamel(kmer_dict256_t(), kmer256_t(0), path, k, d_max, of, maskf, complements, false, algorithm, false, assume_simplitigs, min_frequency);
     }
+}
+
+/// Return the default prefix of BMS output files: the path without .gz and FASTA extensions.
+std::string BMSPrefix(std::string path) {
+    auto strip = [&path](const std::string &suffix) {
+        if (path.size() > suffix.size() && path.compare(path.size() - suffix.size(), suffix.size(), suffix) == 0) {
+            path.resize(path.size() - suffix.size());
+            return true;
+        }
+        return false;
+    };
+    strip(".gz");
+    strip(".fa") || strip(".fasta") || strip(".fna");
+    return path;
+}
+
+int camel_bms(int argc, char **argv) {
+    std::string subcommand = "bms";
+    std::string path;
+    if (argc > 1 && std::string(argv[argc - 1]) != "-h") {
+        path = argv[argc - 1];
+        argc--;
+    }
+    int k = 0;
+    bool complements = true;
+    bool output_abundances = false;
+    std::string prefix;
+    int opt;
+    try {
+        while ((opt = getopt(argc, argv, "k:o:uAh"))  != -1) {
+            switch(opt) {
+                case 'k':
+                    k = std::stoi(optarg);
+                    break;
+                case 'o':
+                    prefix = optarg;
+                    break;
+                case 'u':
+                    complements = false;
+                    break;
+                case 'A':
+                    output_abundances = true;
+                    break;
+                case 'h':
+                    usage_subcommand(subcommand);
+                    return 0;
+                default:
+                    return usage_subcommand(subcommand);
+            }
+        }
+    } catch (std::invalid_argument&) {
+        return usage_subcommand(subcommand);
+    }
+    if (path.empty()) {
+        std::cerr << "Required positional parameter path to the file not set." << std::endl;
+        return usage_subcommand(subcommand);
+    }
+    if (k == 0) {
+        std::cerr << "Required parameter k not set." << std::endl;
+        return usage_subcommand(subcommand);
+    } else if (k < 0) {
+        std::cerr << "k must be positive." << std::endl;
+        return usage_subcommand(subcommand);
+    } else if (k > MAX_K) {
+        std::cerr << "k > " << MAX_K << " not supported." << std::endl;
+        return usage_subcommand(subcommand);
+    }
+    if (prefix.empty()) prefix = BMSPrefix(path);
+
+    WriteLog("Started computation of BMS from unitigs '" + path + "'.");
+    RawVector<int64_t> abundances;
+    PackedSequences unitigs;
+    try {
+        unitigs = ReadUnitigs(path, k, output_abundances ? &abundances : nullptr);
+    } catch (std::exception &e) {
+        std::cerr << "Error reading '" << path << "': " << e.what() << std::endl;
+        return 1;
+    }
+    if (unitigs.empty()) {
+        std::cerr << "Path '" << path << "' contains no sequences. Make sure that your file is a FASTA or gzipped FASTA." << std::endl;
+        return 1;
+    }
+    WriteLog("Finished 1. part: reading unitigs (" + std::to_string(unitigs.size()) + " unitigs, l=" +
+             std::to_string(unitigs.total_length()) + ").");
+
+    std::vector<std::string> extensions = {"superstr", "mask", "joins"};
+    if (output_abundances) extensions.push_back("abundances");
+    std::vector<std::ofstream> outputs(extensions.size());
+    for (size_t i = 0; i < extensions.size(); ++i) {
+        std::string output_path = prefix + "." + extensions[i];
+        outputs[i].open(output_path);
+        if (!outputs[i]) {
+            std::cerr << "Cannot open output file '" << output_path << "'." << std::endl;
+            return 1;
+        }
+    }
+    std::ostream *abundancesf = output_abundances ? &outputs[3] : nullptr;
+    const RawVector<int64_t> *abundancesp = output_abundances ? &abundances : nullptr;
+    BMS(unitigs, k, complements, outputs[0], outputs[1], outputs[2], abundancesp, abundancesf);
+    for (size_t i = 0; i < extensions.size(); ++i) {
+        outputs[i].close();
+        if (!outputs[i]) {
+            std::cerr << "Failed to write output file '" << prefix + "." + extensions[i] << "'." << std::endl;
+            return 1;
+        }
+    }
+    WriteLog("Finished BMS computation: " + prefix + ".{" + [&]() {
+        std::string joined;
+        for (size_t i = 0; i < extensions.size(); ++i) joined += (i ? "," : "") + extensions[i];
+        return joined;
+    }() + "}.");
+    return 0;
+}
+
+int camel_bms_to_unitigs(int argc, char **argv) {
+    std::string subcommand = "bms2unitigs";
+    std::string prefix;
+    if (argc > 1 && std::string(argv[argc - 1]) != "-h") {
+        prefix = argv[argc - 1];
+        argc--;
+    }
+    int k = 0;
+    bool input_abundances = false;
+    std::string output_path;
+    int opt;
+    try {
+        while ((opt = getopt(argc, argv, "k:o:Ah"))  != -1) {
+            switch(opt) {
+                case 'k':
+                    k = std::stoi(optarg);
+                    break;
+                case 'o':
+                    output_path = optarg;
+                    break;
+                case 'A':
+                    input_abundances = true;
+                    break;
+                case 'h':
+                    usage_subcommand(subcommand);
+                    return 0;
+                default:
+                    return usage_subcommand(subcommand);
+            }
+        }
+    } catch (std::invalid_argument&) {
+        return usage_subcommand(subcommand);
+    }
+    if (prefix.empty()) {
+        std::cerr << "Required positional parameter prefix of the BMS archive not set." << std::endl;
+        return usage_subcommand(subcommand);
+    }
+    if (k == 0) {
+        std::cerr << "Required parameter k not set." << std::endl;
+        return usage_subcommand(subcommand);
+    } else if (k < 0) {
+        std::cerr << "k must be positive." << std::endl;
+        return usage_subcommand(subcommand);
+    } else if (k > MAX_K) {
+        std::cerr << "k > " << MAX_K << " not supported." << std::endl;
+        return usage_subcommand(subcommand);
+    }
+    if (output_path.empty()) output_path = prefix + ".unitigs.fa";
+
+    std::vector<std::string> extensions = {"superstr", "mask", "joins"};
+    if (input_abundances) extensions.push_back("abundances");
+    std::vector<std::ifstream> inputs(extensions.size());
+    for (size_t i = 0; i < extensions.size(); ++i) {
+        std::string input_path = prefix + "." + extensions[i];
+        inputs[i].open(input_path);
+        if (!inputs[i]) {
+            std::cerr << "Cannot open input file '" << input_path << "'." << std::endl;
+            return 1;
+        }
+    }
+    std::ofstream output(output_path);
+    if (!output) {
+        std::cerr << "Cannot open output file '" << output_path << "'." << std::endl;
+        return 1;
+    }
+
+    WriteLog("Started decoding unitigs from BMS '" + prefix + "'.");
+    size_t unitigs;
+    try {
+        unitigs = BMSToUnitigs(inputs[0], inputs[1], inputs[2], input_abundances ? &inputs[3] : nullptr, k, output);
+    } catch (std::exception &e) {
+        std::cerr << "Error decoding BMS '" << prefix << "': " << e.what() << std::endl;
+        return 1;
+    }
+    output.close();
+    if (!output) {
+        std::cerr << "Failed to write output file '" << output_path << "'." << std::endl;
+        return 1;
+    }
+    WriteLog("Finished decoding " + std::to_string(unitigs) + " unitigs to '" + output_path + "'.");
+    return 0;
 }
 
 int camel_optimize(int argc, char **argv) {
@@ -666,7 +878,7 @@ int camel_spss_to_ms(int argc, char **argv) {
     return 0;
 }
 
-int main(int argc, char **argv) {
+int run(int argc, char **argv) {
     if (argc == 1 || std::string(argv[1]) == "-h") {
         usage();
         return 0;
@@ -684,8 +896,23 @@ int main(int argc, char **argv) {
         return camel_ms_to_spss(argc - 1, argv + 1);
     } else if (std::string(argv[1]) == "spss2ms") {
         return camel_spss_to_ms(argc - 1, argv + 1);
+    } else if (std::string(argv[1]) == "bms") {
+        return camel_bms(argc - 1, argv + 1);
+    } else if (std::string(argv[1]) == "bms2unitigs") {
+        return camel_bms_to_unitigs(argc - 1, argv + 1);
     } else {
         std::cerr << "Command '" << argv[1] << "' not recognized." << std::endl;
         return usage(); 
+    }
+}
+
+int main(int argc, char **argv) {
+    // The output is written in large blocks; there is no need to synchronize the C++ streams with stdio.
+    std::ios_base::sync_with_stdio(false);
+    try {
+        return run(argc, argv);
+    } catch (std::exception &e) {
+        std::cerr << "Error: " << e.what() << std::endl;
+        return 1;
     }
 }

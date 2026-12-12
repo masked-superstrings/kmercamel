@@ -6,8 +6,6 @@
 
 #include "uint256_t/uint256_t.h"
 
-#include "ac/kmers_ac.h"
-
 typedef __uint128_t kmer128_t;
 typedef uint64_t kmer64_t;
 typedef uint256_t kmer256_t;
@@ -125,3 +123,6 @@ inline char Masked(char c, bool mask) {
     int masked_difference = (c <= 'Z') - (int) mask;
     return c + (char) masked_difference * ('a' - 'A');
 }
+
+// Included at the end as it needs the k-mer types defined above (and includes this file itself).
+#include "ac/kmers_ac.h"

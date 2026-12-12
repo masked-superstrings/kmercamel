@@ -79,6 +79,34 @@ For a super-efficient compression of the superstring (often <2 bits / bp), you u
 
 If the masked superstrings are to be computed from simplitigs/unitigs, change the first line to `kmercamel compute -k 31 -o ms.msfa -S simplitigs.fa`.
 
+### BMS archives of unitigs
+
+The BMS (BiGreedy Masked Superstring) storage format losslessly stores unitigs, up to their order and orientation, together with their abundances.
+```
+kmercamel bms -k 31 -A unitigs.fa          # Creates unitigs.superstr, unitigs.mask, unitigs.joins, and unitigs.abundances
+xz -T1 -9 unitigs.superstr
+bzip2 --best unitigs.mask unitigs.joins unitigs.abundances
+```
+The input is assumed to consist of unitigs, but this is not checked. The four output files are:
+- `.superstr`: the BiGreedy superstring S as a single line over `ACGT` (the same superstring as `compute -S`),
+- `.mask`: the default min-one mask M of S as a single line of `0`/`1` characters,
+- `.joins`: a single line J of `0`/`1` characters of the same length; `J[i] = 1` iff a unitig starts at position `i` and is merged with the previous unitig by a `(k-1)`-overlap,
+- `.abundances` (only with `-A`): the abundance of each unitig multiplied by 10 and rounded, one per line, in the order in which the unitigs appear in S. The abundance is read from the `ka:f:` header tag (Logan) or, if absent, the `km:f:` tag (BCALM).
+
+The output files are named after the input with `.gz` and `.fa`/`.fasta`/`.fna` removed; use `-o PREFIX` to choose another prefix.
+The input may be gzipped or read from the standard input (`-`); e.g., for unitigs compressed by zstd, use `zstd -dc unitigs.fa.zst | kmercamel bms -k 31 -o unitigs -`.
+
+To decode the unitigs, split S into the maximal runs of ones in M, extend each run by the next `k-1` characters of S, and split these simplitigs at the ones in J (each piece again extended by `k-1` characters).
+The unitigs may be reordered and reverse complemented (use `-u` to preserve orientation).
+The `bms2unitigs` subcommand does this in a single pass over the archive:
+```
+kmercamel bms2unitigs -k 31 -A bms     # Creates bms.unitigs.fa from bms.{superstr,mask,joins,abundances}
+```
+The unitigs are output in the order and orientation in which they appear in S, numbered from 0 in the headers (`>0`, `>1`, ...).
+With `-A`, the headers also contain the abundances divided by 10 in the `ka:f:` tag (e.g., `>0 ka:f:3.6`).
+Use `-o FILE` to choose another output file.
+The archive is not checked to be valid (e.g., that M is the min-one mask), only that S, M, and J have the same length and that there are as many abundances as unitigs.
+
 ### k-mer set indexing
 
 Example with [FMSI](https://github.com/masked-superstrings/fmsi):
@@ -90,7 +118,9 @@ fmsi index -p ms-opt.msfa                                          # Create a k-
 ### Time and memory
 
 To compute masked superstrings from scratch usually takes about 0.2-1.0s / 1M k-mers, but depends on the exact dataset; in particular about 30min to compute masked superstrings for the human genome. The memory consumption on human genome is about 36 GB.
-Unless the provided unitigs/simplitigs are nearly isolated $k$-mers, it is faster to compute masked superstrings from unitigs/simplitigs. Computation from simplitigs is faster proportionally to the cummulative length of the representations.
+It is much faster to compute masked superstrings (or BMS archives) from unitigs/simplitigs, as the time is then proportional to the number of unitigs/simplitigs and their cumulative length
+instead of the number of $k$-mers. For instance, for 13.8M unitigs of a human microbiome sample with 781M nucleotides in total ($k = 31$), `kmercamel bms` takes about 12 seconds on a desktop computer (including about 3 seconds of decompressing the gzipped input) and uses 0.8 GB of memory.
+For $k \le 33$, the memory consumption in this regime is two bits per nucleotide plus about 40-70 bytes per unitig/simplitig.
 
 ## Detailed instructions
 
@@ -124,6 +154,13 @@ Compute lower bound on the minimum possible superstring length of a k-mer set:
 ./kmercamel lowerbound -k 31 yourfile.fa        # Print the lower bound.
 ./kmercamel lowerbound -k 31 -S simplitigs.fa   # Computation of lower bound faster directly from maximal simplitigs.
 ./kmercamel lowerbound -k 31 -z 2 yourfile.fa   # Filter k-mer with fewer occurrences than 2
+```
+
+Compute the BMS archive from unitigs (see [above](#bms-archives-of-unitigs)):
+```
+kmercamel bms -k 31 unitigs.fa                # Superstring, mask, and unitig joins
+kmercamel bms -k 31 -A -o out unitigs.fa.gz   # Also abundances; output to out.superstr, out.mask, out.joins, out.abundances
+kmercamel bms2unitigs -k 31 -A out            # Decode the unitigs with abundances from the archive to out.unitigs.fa
 ```
 
 To view all options for a particular subcommand, run `kmercamel <subcommand> -h`.
@@ -163,6 +200,10 @@ You can verify all the algorithms for `1 < k < 128` on a *S. pneumoniae* by runn
 To run it on another dataset, see the [verification script](./verify.py).
 
 You can run the C++ unittests by `make cpptest`.
+
+The `bms` and `bms2unitigs` subcommands are tested by `make bmstest`, which runs `python3 tests/bms_test.py`, checks BMS archives of simplitigs for several $k$ by `bms_verify`, and checks that `bms2unitigs` decodes the input simplitigs from them.
+This checker (`tests/bms_verify.cpp`, built by `make bms_verify`) decodes the unitigs from an archive, compares them with the input, and verifies that the superstring
+can be produced by the greedy algorithm; run it as `./bms_verify -k 31 unitigs.fa PREFIX` (with `-u` for archives computed with `-u`).
 
 To run all the test, simply run `make test`.
 

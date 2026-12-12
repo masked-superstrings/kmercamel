@@ -1,5 +1,7 @@
 #include "kmers_unittest.h"
 #include "parser_unittest.h"
+#include "sequences_unittest.h"
+#include "fasta_reader_unittest.h"
 #include "global_unittest.h"
 #include "global_sparse_unittest.h"
 #include "global_ac_unittest.h"
@@ -11,6 +13,7 @@
 #include "masks_unittest.h"
 #include "conversions_unittest.h"
 #include "simplitigs_unittest.h"
+#include "bms_unittest.h"
 
 #include "gtest/gtest.h"
 
