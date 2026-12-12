@@ -147,7 +147,8 @@ int kmercamel(kh_wrapper_t wrapper, kmer_t kmer_type, std::string path, int k, i
         return ret;
     }
 
-    if (!lower_bound) WriteLog("Started computation of a masked superstring from '" + path + "'.");
+    if (!lower_bound) WriteLog("Started computation of a masked superstring from '" + path +
+                              "' (starting from " + (assume_simplitigs ? "simplitigs" : "k-mers") + ").");
     else WriteLog("Started computation of a masked superstring length lower bound from '" + path + "'.");
 
     /* Handle streaming algorithm separately. */
@@ -191,7 +192,8 @@ int kmercamel(kh_wrapper_t wrapper, kmer_t kmer_type, std::string path, int k, i
                     return usage_subcommand(lower_bound ? "lowerbound" : "compute");
                 }
             }
-            WriteLog("Finished 1. part: simplitigs (" + std::to_string(simplitigs.size()) + " simplitigs).");
+            WriteLog("Finished 1. part: simplitigs (" + std::to_string(simplitigs.size()) +
+                     " simplitigs, l=" + std::to_string(simplitigs.total_length()) + ").");
             // The greedy algorithm on simplitigs is efficient even if most of them are isolated k-mers,
             // so there is no need to compute directly from k-mers (GlobalSparse) in such a case.
             if (lower_bound) std::cout << LowerBoundLength(simplitigs, k, complements);
@@ -410,7 +412,8 @@ int camel_bms(int argc, char **argv) {
         std::cerr << "Path '" << path << "' contains no sequences. Make sure that your file is a FASTA or gzipped FASTA." << std::endl;
         return 1;
     }
-    WriteLog("Finished 1. part: reading unitigs (" + std::to_string(unitigs.size()) + " unitigs).");
+    WriteLog("Finished 1. part: reading unitigs (" + std::to_string(unitigs.size()) + " unitigs, l=" +
+             std::to_string(unitigs.total_length()) + ").");
 
     std::vector<std::string> extensions = {"superstr", "mask", "joins"};
     if (output_abundances) extensions.push_back("abundances");

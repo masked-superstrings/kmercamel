@@ -570,6 +570,10 @@ class GreedyJoiner {
     size_t prefix_count_ = 0;
     /// The numbers of entries marked as dead in the list of prefixes and in the lists of suffixes.
     size_t prefix_tombstones_ = 0, suffix_tombstones_ = 0;
+    /// For the progress reports: the number of joins, twice the length saved by the joins, and the lowest overlap
+    /// length for which a report was written.
+    size_t join_count_ = 0, saved_twice_ = 0;
+    int reported_d_;
 
     bool IsFree(IdT end) const { return links_[end] & FREE_BIT; }
 
@@ -590,8 +594,28 @@ class GreedyJoiner {
         links_[x] = y;
         links_[y] = x;
         overlaps_[x] = overlaps_[y] = overlap;
+        ++join_count_;
+        // A join of an end with itself (only when computing the lower bound in the bidirectional model) closes
+        // a cycle of the vertex and its reverse complement and so it saves only half of the overlap (see LowerBoundLength).
+        saved_twice_ += size_t(x == y ? 1 : 2) * overlap;
         (size_t(x) < n_ ? free_left_ : free_right_) -= 1;
         if (x != y) (size_t(y) < n_ ? free_left_ : free_right_) -= 1;
+    }
+
+    /// Write the progress reports for the overlap lengths down to d which have not been reported yet.
+    /// (A join of two ends represents one join of sequences, also in the bidirectional model.)
+    /// When computing the lower bound, the total length is that of the partial cycle cover, which ends up
+    /// being the lower bound.
+    void ReportProgress(int d) {
+        const size_t total_length = (2 * sequences_.total_length() - saved_twice_) / 2;
+        for (; reported_d_ > d; ) {
+            --reported_d_;
+            std::string remaining = lower_bound_
+                    ? std::to_string(free_left_ + free_right_) + " free ends remain"
+                    : std::to_string(n_ - join_count_) + " sequences remain";
+            WriteLog(std::to_string(reported_d_) + "-overlaps finished, " + remaining + ", total length " +
+                     std::to_string(total_length) + ".");
+        }
     }
 
     /// The numbers of ends which should be in the list of prefixes and in the list of suffixes.
@@ -1064,6 +1088,7 @@ class GreedyJoiner {
                   << " dead), joined ends " << stats_free - free_left_ - free_right_
                   << ", " << KMERCAMEL_STATS_SINCE(stats_start) << " s" << std::endl;
 #endif
+        ReportProgress(d);
     }
 
     /// Remove the prefixes marked as dead.
@@ -1401,7 +1426,7 @@ class GreedyJoiner {
 public:
     GreedyJoiner(const PackedSequences &sequences, int k, bool complements, bool lower_bound)
             : sequences_(sequences), n_(sequences.size()), m_(k - 1), complements_(complements),
-              lower_bound_(lower_bound), free_left_(sequences.size()), free_right_(sequences.size()) {
+              lower_bound_(lower_bound), free_left_(sequences.size()), free_right_(sequences.size()), reported_d_(k) {
         links_.resize(2 * n_);
         overlaps_.resize(2 * n_);
         for (size_t i = 0; i < n_; ++i) {
@@ -1432,6 +1457,8 @@ public:
         } else {
             NarrowPhase(m_);
         }
+        // The passes for the lowest overlap lengths are skipped when there is nothing left to join.
+        ReportProgress(0);
         return SimplitigJoins(n_, std::move(links_), std::move(overlaps_));
     }
 };
@@ -1560,6 +1587,7 @@ size_t SuperstringFromPath(kh_wrapper_t wrapper, kmer_t kmerType, const Simpliti
                            std::ostream& of, std::ostream *maskf, const int k, const bool complements) {
     using greedy_detail::OutputBuffer;
     size_t length = 0;
+    MaskStatistics min_stats, max_stats;
     if (maskf == nullptr) {
         OutputBuffer out(of);
         ForEachSimplitigOnPath(joins, complements, [&](size_t index, bool reversed, int, int next_overlap) {
@@ -1570,8 +1598,12 @@ size_t SuperstringFromPath(kh_wrapper_t wrapper, kmer_t kmerType, const Simpliti
             char *place = out.reserve(printed, greedy_detail::DECODE_OVERRUN);
             greedy_detail::DecodeSimplitig(simplitigs, index, reversed, 0, printed, place);
             greedy_detail::ToLowerCase(place + masked, printed - masked);
+            min_stats.Add(true, masked);
+            min_stats.Add(false, printed - masked);
             length += printed;
         }, &simplitigs);
+        out.flush();
+        WriteSuperstringLog(length, "min-one", min_stats);
         return length;
     }
 
@@ -1591,11 +1623,16 @@ size_t SuperstringFromPath(kh_wrapper_t wrapper, kmer_t kmerType, const Simpliti
             // The mask of the k-mers starting in the previous simplitig and ending in this one.
             for (int j = 0; j < k - previous_overlap - 1; ++j) {
                 last = ((last << 2) | kmer_t(nucleotideToInt[(uint8_t)current[previous_overlap + j]])) & kmer_mask;
-                mask_out.put(Masked(NucleotideAtIndex(last, k, 0), containsKMer(kMersDict, wrapper, last, k, complements)));
+                bool present = containsKMer(kMersDict, wrapper, last, k, complements);
+                mask_out.put(Masked(NucleotideAtIndex(last, k, 0), present));
+                max_stats.Add(present);
             }
         }
         size_t printed = simplitig_length - std::max(next_overlap, 0);
         size_t masked = simplitig_length - k + 1;
+        min_stats.Add(true, masked);
+        min_stats.Add(false, printed - masked);
+        max_stats.Add(true, masked);
         std::memcpy(mask_out.reserve(masked), current.data(), masked);
         last = 0;
         for (size_t i = masked - 1; i < simplitig_length; ++i) {
@@ -1611,6 +1648,8 @@ size_t SuperstringFromPath(kh_wrapper_t wrapper, kmer_t kmerType, const Simpliti
     mask_out.flush();
     (*maskf) << std::endl;
     wrapper.kh_destroy_set(kMersDict);
+    WriteSuperstringLog(length, "min-one", min_stats);
+    WriteSuperstringLog(length, "max-one", max_stats);
     return length;
 }
 
@@ -1625,6 +1664,5 @@ void Global(kh_wrapper_t wrapper, kmer_t kmerType, const PackedSequences &simpli
     }
     auto joins = OverlapHamiltonianPath(simplitigs, k, complements);
     WriteLog("Finished 2. part: Hamiltonian path.");
-    size_t length = SuperstringFromPath(wrapper, kmerType, joins, simplitigs, of, maskf, k, complements);
-    WriteLog("Finished 3. part: masked superstring (l=" + std::to_string(length) + ").");
+    SuperstringFromPath(wrapper, kmerType, joins, simplitigs, of, maskf, k, complements);
 }

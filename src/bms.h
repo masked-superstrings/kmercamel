@@ -139,6 +139,7 @@ inline size_t BMSFromPath(const SimplitigJoins &joins, const PackedSequences &un
     std::optional<OutputBuffer> abundances_out;
     if (abundancesf != nullptr) abundances_out.emplace(*abundancesf);
     size_t length = 0;
+    MaskStatistics mask_stats;
     ForEachSimplitigOnPath(joins, complements, [&](size_t index, bool reversed, int previous_overlap, int next_overlap) {
         size_t unitig_length = unitigs.length(index);
         size_t kmer_count = unitig_length - k + 1;
@@ -148,6 +149,8 @@ inline size_t BMSFromPath(const SimplitigJoins &joins, const PackedSequences &un
                                        superstring_out.reserve(printed, greedy_detail::DECODE_OVERRUN));
         mask_out.fill('1', kmer_count);
         mask_out.fill('0', printed - kmer_count);
+        mask_stats.Add(true, kmer_count);
+        mask_stats.Add(false, printed - kmer_count);
         joins_out.put(previous_overlap == k - 1 ? '1' : '0');
         joins_out.fill('0', printed - 1);
         if (abundancesf != nullptr) {
@@ -161,6 +164,8 @@ inline size_t BMSFromPath(const SimplitigJoins &joins, const PackedSequences &un
     superstring_out.put('\n');
     mask_out.put('\n');
     joins_out.put('\n');
+    WriteLog("Finished 3. part: BMS (l=" + std::to_string(length) + ", ones=" + std::to_string(mask_stats.ones) +
+             ", runs=" + std::to_string(mask_stats.runs) + ").");
     return length;
 }
 
@@ -174,9 +179,7 @@ inline size_t BMS(const PackedSequences &unitigs, int k, bool complements,
     }
     auto joins = OverlapHamiltonianPath(unitigs, k, complements);
     WriteLog("Finished 2. part: Hamiltonian path.");
-    size_t length = BMSFromPath(joins, unitigs, k, complements, superstringf, maskf, joinsf, abundances, abundancesf);
-    WriteLog("Finished 3. part: BMS (l=" + std::to_string(length) + ").");
-    return length;
+    return BMSFromPath(joins, unitigs, k, complements, superstringf, maskf, joinsf, abundances, abundancesf);
 }
 
 namespace bms_detail {
