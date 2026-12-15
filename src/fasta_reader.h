@@ -3,11 +3,39 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include <zlib.h>
+
+#include "sequences.h"
+#include "threads.h"
+
+namespace fasta_detail {
+    /// Read up to the given number of bytes of the (decompressed) file; return their number, which is 0 only at
+    /// the end of the file.
+    inline size_t ReadFile(gzFile file, char *buffer, size_t space) {
+        if (space > (size_t(1) << 30)) space = size_t(1) << 30;
+        int got = gzread(file, buffer, (unsigned)space);
+        if (got < 0) {
+            int error;
+            const char *message = gzerror(file, &error);
+            throw std::runtime_error(std::string("error while reading the input: ") + message);
+        }
+        if (got == 0) {
+            int error;
+            const char *message = gzerror(file, &error);
+            if (error != Z_OK && error != Z_STREAM_END) {
+                throw std::runtime_error(std::string("error while reading the input: ") + message);
+            }
+        }
+        return size_t(got);
+    }
+}
 
 /// A parser of (optionally gzipped) FASTA and FASTQ files reading the input in large blocks.
 ///
@@ -24,6 +52,8 @@ class FastaReader {
     bool eof_ = false;
     /// Whether the character at begin_ is known to start a header.
     bool at_header_ = false;
+    /// Whether the buffer was allocated by the reader.
+    bool owns_buffer_ = true;
 
     /// Read more data, keeping only the data from the given position on (moved to the beginning of the buffer).
     void refill(size_t keep) {
@@ -38,22 +68,8 @@ class FastaReader {
             buffer_ = buffer;
             capacity_ = capacity;
         }
-        size_t space = capacity_ - end_;
-        if (space > (size_t(1) << 30)) space = size_t(1) << 30;
-        int got = gzread(file_, buffer_ + end_, (unsigned)space);
-        if (got < 0) {
-            int error;
-            const char *message = gzerror(file_, &error);
-            throw std::runtime_error(std::string("error while reading the input: ") + message);
-        }
-        if (got == 0) {
-            eof_ = true;
-            int error;
-            const char *message = gzerror(file_, &error);
-            if (error != Z_OK && error != Z_STREAM_END) {
-                throw std::runtime_error(std::string("error while reading the input: ") + message);
-            }
-        }
+        size_t got = fasta_detail::ReadFile(file_, buffer_ + end_, capacity_ - end_);
+        if (got == 0) eof_ = true;
         end_ += got;
         buffer_[end_] = '\0';
     }
@@ -77,9 +93,31 @@ public:
         if (buffer_ == nullptr) throw std::bad_alloc();
         buffer_[0] = '\0';
     }
+    /// A reader of the records in the given data, which may be modified and must be followed by a place for one
+    /// more character.
+    FastaReader(char *data, size_t size) : file_(nullptr), buffer_(data), capacity_(size), end_(size), eof_(true), owns_buffer_(false) {
+        buffer_[end_] = '\0';
+    }
     FastaReader(const FastaReader &) = delete;
     FastaReader &operator=(const FastaReader &) = delete;
-    ~FastaReader() { std::free(buffer_); }
+    ~FastaReader() {
+        if (owns_buffer_) std::free(buffer_);
+    }
+
+    /// Put the given data, which were already read from the file, in front of the rest of the file.
+    /// May be called only before reading the first record.
+    void preload(const char *data, size_t size) {
+        if (capacity_ < 2 * size) {
+            char *buffer = static_cast<char *>(std::realloc(buffer_, 2 * size + 1));
+            if (buffer == nullptr) throw std::bad_alloc();
+            buffer_ = buffer;
+            capacity_ = 2 * size;
+        }
+        std::memcpy(buffer_, data, size);
+        begin_ = 0;
+        end_ = size;
+        buffer_[end_] = '\0';
+    }
 
     /// Read the next record; return false if there is none.
     /// The record is valid until the next call. The name, comment and sequence are not null-terminated,
@@ -185,3 +223,136 @@ private:
         return c == ' ' || (unsigned char)(c - '\t') <= '\r' - '\t';
     }
 };
+
+/// Cuts a FASTA or FASTQ file into chunks consisting of whole records, which can be parsed independently of each
+/// other. A file starting with a FASTA record is cut at lines starting with '>' without being parsed.
+/// Other files (in FASTQ, a line starting with '@' need not be a header) are parsed here and their records are
+/// passed on as FASTA records.
+class FastaChunkSource {
+    gzFile file_;
+    const size_t chunk_size_;
+    /// The data which were read from the file behind the last chunk.
+    RawVector<char> carry_;
+    size_t carry_size_ = 0;
+    bool started_ = false, eof_ = false;
+    /// Parses the file if it is not cut without parsing.
+    std::unique_ptr<FastaReader> parser_;
+
+    size_t Read(char *buffer, size_t space) {
+        if (eof_ || space == 0) return 0;
+        size_t got = fasta_detail::ReadFile(file_, buffer, space);
+        if (got == 0) eof_ = true;
+        return got;
+    }
+
+    /// Find out by the beginning of the file how it is going to be cut.
+    void Start() {
+        started_ = true;
+        const size_t probe = chunk_size_ < (size_t(1) << 16) ? chunk_size_ : (size_t(1) << 16);
+        carry_.resize(probe);
+        while (!eof_ && carry_size_ < probe) carry_size_ += Read(carry_.data() + carry_size_, probe - carry_size_);
+        // As in FastaReader, the first record starts with the first of the characters '>' and '@'.
+        size_t first = 0;
+        while (first < carry_size_ && carry_[first] != '>' && carry_[first] != '@') ++first;
+        if (first < carry_size_ && carry_[first] == '>') return;
+        parser_.reset(new FastaReader(file_));
+        parser_->preload(carry_.data(), carry_size_);
+        carry_size_ = 0;
+    }
+
+    size_t NextParsed(RawVector<char> &buffer) {
+        if (buffer.size() < chunk_size_ + 1) buffer.resize(chunk_size_ + 1);
+        size_t size = 0;
+        FastaReader::Record record;
+        while (size < chunk_size_ && parser_->next(record)) {
+            const size_t needed = record.name_length + record.comment_length + record.length + 4;
+            if (buffer.size() < size + needed + 1) buffer.resize(std::max(2 * buffer.size(), size + needed + 1));
+            char *out = buffer.data() + size;
+            *out++ = '>';
+            std::memcpy(out, record.name, record.name_length);
+            out += record.name_length;
+            if (record.comment_length) {
+                *out++ = ' ';
+                std::memcpy(out, record.comment, record.comment_length);
+                out += record.comment_length;
+            }
+            *out++ = '\n';
+            std::memcpy(out, record.sequence, record.length);
+            out += record.length;
+            *out++ = '\n';
+            size = out - buffer.data();
+        }
+        return size;
+    }
+public:
+    /// The file is not closed by the source.
+    explicit FastaChunkSource(gzFile file, size_t chunk_size = size_t(1) << 20) : file_(file), chunk_size_(chunk_size < 1 ? 1 : chunk_size) {
+        gzbuffer(file_, 1 << 16);
+    }
+
+    /// Put the next chunk into the buffer (enlarging it if needed, so that there is a place for one more character
+    /// behind the chunk) and return the size of the chunk; return 0 at the end of the file.
+    size_t next(RawVector<char> &buffer) {
+        if (!started_) Start();
+        if (parser_) return NextParsed(buffer);
+        size_t size = carry_size_;
+        if (buffer.size() < chunk_size_ + size + 1) buffer.resize(chunk_size_ + size + 1);
+        if (size) std::memcpy(buffer.data(), carry_.data(), size);
+        carry_size_ = 0;
+        // The characters from this position on were not examined when looking for the last record.
+        size_t unexamined = 1;
+        for (;;) {
+            while (!eof_ && size + 1 < buffer.size()) size += Read(buffer.data() + size, buffer.size() - 1 - size);
+            if (eof_) return size;
+            // The chunk ends before the last line starting with '>' (which is not at its beginning).
+            for (size_t i = size - 1; i >= unexamined; --i) {
+                if (buffer[i] != '>' || buffer[i - 1] != '\n') continue;
+                carry_size_ = size - i;
+                if (carry_.size() < carry_size_) carry_.resize(carry_size_);
+                std::memcpy(carry_.data(), buffer.data() + i, carry_size_);
+                return i;
+            }
+            // A record which does not fit into the buffer.
+            unexamined = size;
+            buffer.resize(2 * buffer.size());
+        }
+    }
+};
+
+/// Read the given FASTA or FASTQ file by several threads. The file is cut into chunks of whole records;
+/// parse(reader, result) is called for each chunk with a reader of its records and with an empty result
+/// (for several chunks at once), and consume(result) is then called for the chunks in their order in the file.
+template <typename Result, typename ParseF, typename ConsumeF>
+void ReadFastaInChunks(gzFile file, ParseF &&parse, ConsumeF &&consume, size_t chunk_size = size_t(1) << 20) {
+    struct Chunk {
+        RawVector<char> text;
+        size_t size = 0;
+        Result result;
+    };
+    FastaChunkSource source(file, chunk_size);
+    // The buffers of the consumed chunks are used again.
+    std::mutex buffers_mutex;
+    std::vector<RawVector<char>> buffers;
+    OrderedPipeline<Chunk> pipeline;
+    pipeline.produce = [&](Chunk &chunk) {
+        {
+            std::lock_guard<std::mutex> lock(buffers_mutex);
+            if (!buffers.empty()) {
+                chunk.text = std::move(buffers.back());
+                buffers.pop_back();
+            }
+        }
+        chunk.size = source.next(chunk.text);
+        return chunk.size > 0;
+    };
+    pipeline.transform = [&](Chunk &chunk, int) {
+        FastaReader reader(chunk.text.data(), chunk.size);
+        parse(reader, chunk.result);
+    };
+    pipeline.sinks.emplace_back([&](Chunk &chunk) {
+        consume(chunk.result);
+        std::lock_guard<std::mutex> lock(buffers_mutex);
+        buffers.push_back(std::move(chunk.text));
+    });
+    pipeline.Run();
+}

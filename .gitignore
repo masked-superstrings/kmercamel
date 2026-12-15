@@ -8,6 +8,7 @@ kmercamel-large
 kmercameltest-large
 kmercameltest-extra-large
 bms_verify
+ms_verify
 src/version.h
 🐫
 bin/

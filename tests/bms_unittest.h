@@ -4,6 +4,8 @@
 #include "kmer_types.h"
 
 #include <algorithm>
+#include <filesystem>
+#include <fstream>
 #include <random>
 #include <set>
 #include <sstream>
@@ -69,6 +71,61 @@ namespace {
             EXPECT_EQ(t.wantJoins, joins.str());
             EXPECT_EQ(t.wantAbundances, abundances_out.str());
             EXPECT_EQ(t.wantSuperstring.size() - 1, length);
+        }
+    }
+
+    // With several threads, the unitigs and the abundances are read in chunks and the archive is written in batches;
+    // for the same joins, the archive has to be the same as the one written by a single thread.
+    TEST(BMS, Threads) {
+        std::string path = (std::filesystem::temp_directory_path() / "kmercamel_bms_threads_test.fa").string();
+        std::mt19937_64 random(8);
+        const int k = 9;
+        std::vector<std::string> sequences;
+        {
+            std::ofstream out(path);
+            for (int i = 0; i < 50000; ++i) {
+                std::string sequence(k + random() % 40, 'A');
+                for (char &c : sequence) c = "ACGT"[random() % 4];
+                out << ">" << i << " LN:i:" << sequence.size() << " ka:f:" << (i % 1000) << "." << (i % 10) << "\n" << sequence << "\n";
+                sequences.push_back(sequence);
+            }
+        }
+        RawVector<int64_t> abundances;
+        PackedSequences unitigs;
+        {
+            ScopedThreads scoped(1);
+            unitigs = ReadUnitigs(path, k, &abundances);
+        }
+        ASSERT_EQ(sequences.size(), unitigs.size());
+        for (int threads : {2, 5}) {
+            ScopedThreads scoped(threads);
+            RawVector<int64_t> got_abundances;
+            PackedSequences got = ReadUnitigs(path, k, &got_abundances);
+            ASSERT_EQ(unitigs.size(), got.size());
+            ASSERT_EQ(abundances.size(), got_abundances.size());
+            for (size_t i = 0; i < unitigs.size(); ++i) {
+                ASSERT_EQ(sequences[i], got.to_string(i)) << i;
+                ASSERT_EQ(abundances[i], got_abundances[i]) << i;
+            }
+        }
+        std::remove(path.c_str());
+
+        SimplitigJoins joins = OverlapHamiltonianPath(unitigs, k, true);
+        std::string want[4];
+        size_t want_length = 0;
+        for (int threads : {1, 2, 3, 8}) {
+            ScopedThreads scoped(threads);
+            std::stringstream superstring, mask, joins_out, abundances_out;
+            size_t length = BMSFromPath(joins, unitigs, k, true, superstring, mask, joins_out, &abundances, &abundances_out);
+            std::string got[4] = {superstring.str(), mask.str(), joins_out.str(), abundances_out.str()};
+            if (threads == 1) {
+                for (int i = 0; i < 4; ++i) want[i] = got[i];
+                want_length = length;
+                ASSERT_EQ(length + 1, want[0].size());
+                continue;
+            }
+            ASSERT_EQ(want_length, length);
+            for (int i = 0; i < 4; ++i) ASSERT_TRUE(want[i] == got[i]) << "component " << i << " with " << threads << " threads";
         }
     }
 

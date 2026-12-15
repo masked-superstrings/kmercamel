@@ -3,29 +3,26 @@
 #include <vector>
 #include <iostream>
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <utility>
 
+#include "threads.h"
+#include "output_buffer.h"
 #include "kmers.h"
 #include "khash.h"
 #include "khash_utils.h"
 #include "sequences.h"
 #include "simplitigs.h"
-
-/// Provide possibility to know first and last for reverse complements without storing them.
-/// (Used only by the computation directly from k-mers in global_sparse.h.)
-#define accessFirstLast(a, b, index, n) (((n) > (index)) ? (a)[(index)] : \
-        (((b)[(index) - (n)]) + (n)) % (2*(n)))
-
-/// Determines which fraction of k-mers store its prefixes at one time.
-/// (Used only by the computation directly from k-mers in global_sparse.h.)
-constexpr int MEMORY_REDUCTION_FACTOR = 16;
+#include "kmer_set.h"
 
 /// A path (or a cycle cover) in the overlap graph given by the successor of each vertex and the length of their overlap.
 typedef std::pair<std::vector<size_t>, std::vector<unsigned char>> overlapPath;
@@ -142,13 +139,14 @@ private:
     /// Following the path from its start means a cache miss for each simplitig, each of which has to wait for the
     /// previous one. Therefore, the path is followed from many simplitigs at once in both directions until reaching
     /// a simplitig which was already visited, and the order is then assembled from the visited parts.
+    /// With more threads, each of them follows the path from its own simplitigs.
     template <typename IdT>
     void ComputePathOrder(const IdT *partners, size_t start, RawVector<IdT> &order) const {
         const size_t n = n_;
         order.resize(n);
         auto opposite_end = [n](size_t end) { return end < n ? end + n : end - n; };
         auto simplitig_of = [n](size_t end) { return end < n ? end : end - n; };
-        constexpr size_t MIN_SIZE = KMERCAMEL_PATH_ORDER_MIN_SIZE, STARTS = KMERCAMEL_PATH_ORDER_STARTS;
+        constexpr size_t MIN_SIZE = KMERCAMEL_PATH_ORDER_MIN_SIZE;
         if (n < MIN_SIZE) {
             size_t count = 0;
             for (size_t vertex = start; count < n;) {
@@ -161,6 +159,9 @@ private:
             return;
         }
 
+        const size_t threads = RangeParts(n, Threads(), MIN_SIZE);
+        const bool concurrent = threads > 1;
+        const size_t STARTS = KMERCAMEL_PATH_ORDER_STARTS * threads;
         // A walk from one of the selected simplitigs in one of the two directions.
         struct Walk {
             /// The end through which the last visited simplitig is left.
@@ -184,39 +185,64 @@ private:
         }
         // The walk 2 * i leaves the i-th selected simplitig through its right end and the walk 2 * i + 1 through its left end.
         std::vector<Walk> walks(2 * selected.size());
-        std::vector<size_t> active;
-        for (size_t i = 0; i < walks.size(); ++i) {
-            walks[i].exit = i % 2 == 0 ? selected[i / 2] + n : selected[i / 2];
-            active.push_back(i);
-        }
-        while (!active.empty()) {
-            for (size_t a = 0; a < active.size();) {
-                Walk &walk = walks[active[a]];
-                bool stopped = true;
-                if (overlaps_[walk.exit] == FREE) {
-                    walk.stop = 2 * n;
-                } else {
-                    size_t entry = partners[walk.exit];
-                    size_t simplitig = simplitig_of(entry);
-                    if (is_visited(simplitig)) {
-                        walk.stop = entry;
+        for (size_t i = 0; i < walks.size(); ++i) walks[i].exit = i % 2 == 0 ? selected[i / 2] + n : selected[i / 2];
+        ParallelFor(threads, [&](size_t part, int) {
+            // A walk of this thread with the end through which it is about to enter the next simplitig (if entering).
+            struct Active {
+                Walk *walk;
+                size_t entry;
+                bool entering;
+            };
+            std::vector<Active> active;
+            for (size_t i = walks.size() * part / threads; i < walks.size() * (part + 1) / threads; ++i) active.push_back({&walks[i], 0, false});
+            uint64_t *const visited_words = visited.data();
+            while (!active.empty()) {
+                for (size_t a = 0; a < active.size();) {
+                    Active &current = active[a];
+                    Walk &walk = *current.walk;
+                    bool stopped = false;
+                    if (current.entering) {
+                        // Visit the simplitig unless some walk has already visited it (possibly one of another thread).
+                        const size_t simplitig = simplitig_of(current.entry);
+                        const uint64_t bit = uint64_t(1) << (simplitig & 63);
+                        uint64_t before;
+                        if (concurrent) {
+                            before = __atomic_fetch_or(&visited_words[simplitig >> 6], bit, __ATOMIC_RELAXED);
+                        } else {
+                            before = visited_words[simplitig >> 6];
+                            visited_words[simplitig >> 6] = before | bit;
+                        }
+                        if (before & bit) {
+                            walk.stop = current.entry;
+                            stopped = true;
+                        } else {
+                            walk.entries.push_back(current.entry);
+                            walk.exit = opposite_end(current.entry);
+                        }
+                    }
+                    if (!stopped) {
+                        if (overlaps_[walk.exit] == FREE) {
+                            walk.stop = 2 * n;
+                            stopped = true;
+                        } else {
+                            // Bring what is needed for visiting the next simplitig to the cache in the meantime.
+                            current.entry = partners[walk.exit];
+                            current.entering = true;
+                            KMERCAMEL_PREFETCH_WRITE(&visited_words[simplitig_of(current.entry) >> 6]);
+                            const size_t next_exit = opposite_end(current.entry);
+                            KMERCAMEL_PREFETCH(&overlaps_[next_exit]);
+                            KMERCAMEL_PREFETCH(&partners[next_exit]);
+                        }
+                    }
+                    if (stopped) {
+                        active[a] = active.back();
+                        active.pop_back();
                     } else {
-                        set_visited(simplitig);
-                        walk.entries.push_back(entry);
-                        walk.exit = opposite_end(entry);
-                        KMERCAMEL_PREFETCH(&overlaps_[walk.exit]);
-                        KMERCAMEL_PREFETCH(&partners[walk.exit]);
-                        stopped = false;
+                        ++a;
                     }
                 }
-                if (stopped) {
-                    active[a] = active.back();
-                    active.pop_back();
-                } else {
-                    ++a;
-                }
             }
-        }
+        }, int(threads));
 
         // Assemble the order. A walk stops at a selected simplitig, or at the simplitig visited as the last one by
         // the walk going in the opposite direction, or at the end of the path.
@@ -390,14 +416,15 @@ inline void InsertionSort(E *entries, size_t count) {
 }
 
 /// Sort the entries by the bits of their keys from low_bit up to high_bit - 1, assuming that all higher bits are equal.
-/// The buffer is a working space which is enlarged as needed up to MAX_BUFFER_BYTES.
+/// The buffer is a working space which is enlarged as needed up to MAX_BUFFER_BYTES (each thread has its own).
 ///
 /// Larger inputs are first split in place by eight bits (as in American flag sort). Otherwise, the entries are sorted by
 /// about as many of the highest bits as needed to distinguish them using two passes of LSD radix sort through the
 /// buffer, and then the groups of entries equal in these bits are sorted by the remaining bits.
 template <typename E>
-void RadixSort(E *entries, size_t count, int high_bit, int low_bit, RawVector<E> &buffer) {
-    constexpr size_t SMALL = KMERCAMEL_GREEDY_SORT_SMALL, MAX_BUFFER_BYTES = KMERCAMEL_GREEDY_SORT_BUFFER_BYTES;
+void RadixSort(E *entries, size_t count, int high_bit, int low_bit, RawVector<E> &buffer,
+               const size_t MAX_BUFFER_BYTES = KMERCAMEL_GREEDY_SORT_BUFFER_BYTES) {
+    constexpr size_t SMALL = KMERCAMEL_GREEDY_SORT_SMALL;
     constexpr size_t MAX_DIGIT_BITS = 12;
     for (;;) {
         if (count <= SMALL || high_bit <= low_bit) {
@@ -432,7 +459,7 @@ void RadixSort(E *entries, size_t count, int high_bit, int low_bit, RawVector<E>
         }
         for (int digit = 0; digit < 256; ++digit) {
             if (digit != largest && starts[digit + 1] - starts[digit] > 1) {
-                RadixSort(entries + starts[digit], starts[digit + 1] - starts[digit], shift, low_bit, buffer);
+                RadixSort(entries + starts[digit], starts[digit + 1] - starts[digit], shift, low_bit, buffer, MAX_BUFFER_BYTES);
             }
         }
         entries += starts[largest];
@@ -470,17 +497,40 @@ void RadixSort(E *entries, size_t count, int high_bit, int low_bit, RawVector<E>
         const uint64_t group = Extract64(entries[begin].key, low_shift) & ((uint64_t(1) << bits) - 1);
         size_t end = begin + 1;
         while (end < count && (Extract64(entries[end].key, low_shift) & ((uint64_t(1) << bits) - 1)) == group) ++end;
-        if (end - begin > SMALL) RadixSort(entries + begin, end - begin, low_shift, low_bit, buffer);
+        if (end - begin > SMALL) RadixSort(entries + begin, end - begin, low_shift, low_bit, buffer, MAX_BUFFER_BYTES);
         else if (end - begin > 1) InsertionSort(entries + begin, end - begin);
         begin = end;
     }
 }
 
+/// The parameters of the computation which may be changed, e.g., in tests, so that also small inputs are split
+/// into blocks and among threads.
+struct GreedyParameters {
+    /// The number of 64-bit suffixes in a block of a list.
+    size_t block_entries = KMERCAMEL_GREEDY_BLOCK_ENTRIES;
+    /// The minimum number of entries of the lists in a part processed by one thread, and the number of such parts
+    /// per thread (the parts take different times, so there are more of them than threads).
+    size_t part_min_entries = size_t(1) << 15;
+    size_t parts_per_thread = 4;
+    /// The minimum number of simplitigs per thread for creating the lists by several threads.
+    size_t build_min_sequences = size_t(1) << 13;
+    /// The simplitigs computed from k-mers (see global_sparse.h) are first written to parts with at most this many
+    /// nucleotides and sequences.
+    uint64_t simplitig_part_nucleotides = uint64_t(1) << 22;
+    size_t simplitig_part_sequences = size_t(1) << 16;
+};
+inline GreedyParameters &GreedyParams() {
+    static GreedyParameters parameters;
+    return parameters;
+}
+
 /// Blocks of entries of a fixed size, from which the lists of suffixes are built.
 /// The blocks are recycled so that a list can be rewritten using only a few additional blocks.
+/// Blocks may be taken and returned by several threads at once.
 template <typename E>
 class BlockPool {
     const size_t block_entries_;
+    std::mutex mutex_;
     std::vector<E *> free_;
     std::vector<void *> allocations_;
 public:
@@ -495,27 +545,49 @@ public:
 
     /// Allocate the given number of blocks placed one after another.
     E *allocate(size_t blocks) {
-        // Two more entries so that reading the two entries behind the last one of a block is always valid.
-        void *memory = std::malloc((blocks * block_entries_ + 2) * sizeof(E));
+        void *memory = std::malloc(blocks * block_entries_ * sizeof(E));
         if (memory == nullptr) throw std::bad_alloc();
-        AdviseHugePages(memory, (blocks * block_entries_ + 2) * sizeof(E));
+        AdviseHugePages(memory, blocks * block_entries_ * sizeof(E));
+        std::lock_guard<std::mutex> lock(mutex_);
         allocations_.push_back(memory);
         return static_cast<E *>(memory);
     }
     E *get() {
-        if (free_.empty()) return allocate(1);
-        E *block = free_.back();
-        free_.pop_back();
-        return block;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!free_.empty()) {
+                E *block = free_.back();
+                free_.pop_back();
+                return block;
+            }
+        }
+        return allocate(1);
     }
-    void put(E *block) { free_.push_back(block); }
+    void put(E *block) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        free_.push_back(block);
+    }
 };
 
-/// A list of entries stored in blocks, which are all full except for the last one.
+/// A list of entries stored in blocks.
 template <typename E>
 struct Run {
     std::vector<E *> blocks;
+    /// The number of entries in each block; no block is empty.
+    std::vector<uint32_t> counts;
     size_t count = 0;
+
+    void Add(E *block, size_t entries) {
+        blocks.push_back(block);
+        counts.push_back(uint32_t(entries));
+        count += entries;
+    }
+};
+
+/// A position in a run: the given entry of the given block; the end of the run is the block behind the last one.
+struct RunPosition {
+    size_t block = 0, offset = 0;
+    bool operator==(const RunPosition &other) const { return block == other.block && offset == other.offset; }
 };
 
 /// The computation of the joins of simplitig ends by the greedy algorithm.
@@ -539,10 +611,21 @@ struct Run {
 /// and vice versa. Joined ends are therefore removed from the lists lazily, when they are about to be joined again.
 /// For d = k-1, this is avoided by only having ends with canonical prefixes in the first list and ends with canonical
 /// suffixes in the second one.
+///
+/// With more threads, the lists for an overlap length are split by the values of the prefixes and suffixes into parts
+/// which are processed at once. Each part has its own entries of the lists, but the ends are shared: in the
+/// bidirectional model, an end is in one part by its prefix and in another by its suffix, and joining two ends changes
+/// also the other ends of their two paths. Each join therefore first locks the four ends it works with (see TryJoin).
+/// The joins selected for an overlap length then depend on the order in which the threads get to them, but they
+/// always form a result of the greedy algorithm: each join is valid when it is made, and an end which stays free
+/// was compared with every end with the matching prefix, each of which was found joined or to be the other end
+/// of the same path, which never changes as long as both ends are free.
 template <typename IdT>
 class GreedyJoiner {
     typedef Entry<uint64_t, IdT> NarrowEntry;
     static constexpr IdT FREE_BIT = IdT(1) << (8 * sizeof(IdT) - 1);
+    /// The link of a free end which is locked by a thread; no end has the number of this value without the bit.
+    static constexpr IdT LOCKED = ~IdT(0);
     /// Marks the prefixes and suffixes of ends which are known to be joined.
     static constexpr IdT DEAD = ~IdT(0);
     static constexpr size_t NO_RUN = ~size_t(0);
@@ -550,7 +633,6 @@ class GreedyJoiner {
     static constexpr size_t PREFIX_PADDING = 4;
     static constexpr size_t BATCH = KMERCAMEL_GREEDY_BATCH;
     static constexpr size_t QUEUE = KMERCAMEL_GREEDY_QUEUE;
-    static constexpr size_t BLOCK_ENTRIES = KMERCAMEL_GREEDY_BLOCK_ENTRIES;
     static constexpr size_t CLEANUP_THRESHOLD = KMERCAMEL_GREEDY_CLEANUP_THRESHOLD;
 
     const PackedSequences &sequences_;
@@ -575,16 +657,46 @@ class GreedyJoiner {
     size_t join_count_ = 0, saved_twice_ = 0;
     int reported_d_;
 
+    /// What happened in a part of the lists for an overlap length.
+    struct LevelCounters {
+        size_t joins = 0, saved_twice = 0, joined_left = 0, joined_right = 0, dead_prefixes = 0, dead_suffixes = 0;
+    };
+
+    /// A part of the lists for an overlap length which is processed by one thread.
+    template <typename SEntry>
+    struct LevelPart {
+        /// The prefixes of the part.
+        size_t prefix_begin = 0, prefix_end = 0;
+        /// The entries of each run of suffixes which belong to the part.
+        RunPosition begin[4], end[4];
+        /// The suffixes for the next overlap length written by the part, by the first nucleotide of the current ones.
+        Run<SEntry> output[4];
+        LevelCounters counters;
+    };
+
+    enum class JoinResult { JOINED, PREFIX_END_JOINED, SUFFIX_END_JOINED, FORBIDDEN };
+
     bool IsFree(IdT end) const { return links_[end] & FREE_BIT; }
 
     /// The simplitig of the given end.
     size_t SimplitigOf(IdT end) const { return size_t(end) < n_ ? size_t(end) : size_t(end) - n_; }
 
+    KMERCAMEL_ALWAYS_INLINE void CountJoin(IdT x, IdT y, int overlap, LevelCounters &counters) const {
+        ++counters.joins;
+        // A join of an end with itself (only when computing the lower bound in the bidirectional model) closes
+        // a cycle of the vertex and its reverse complement and so it saves only half of the overlap (see LowerBoundLength).
+        counters.saved_twice += size_t(x == y ? 1 : 2) * overlap;
+        (size_t(x) < n_ ? counters.joined_left : counters.joined_right) += 1;
+        if (x != y) (size_t(y) < n_ ? counters.joined_left : counters.joined_right) += 1;
+    }
+
+    // ----- Joining when the ends are accessed by a single thread. -----
+
     bool MayJoin(IdT x, IdT y) const {
         return lower_bound_ || (x != y && links_[x] != (FREE_BIT | y));
     }
 
-    void Join(IdT x, IdT y, int overlap) {
+    void Join(IdT x, IdT y, int overlap, LevelCounters &counters) {
         if (!lower_bound_) {
             // Join the paths of the two ends.
             IdT a = links_[x] ^ FREE_BIT, b = links_[y] ^ FREE_BIT;
@@ -594,12 +706,107 @@ class GreedyJoiner {
         links_[x] = y;
         links_[y] = x;
         overlaps_[x] = overlaps_[y] = overlap;
-        ++join_count_;
-        // A join of an end with itself (only when computing the lower bound in the bidirectional model) closes
-        // a cycle of the vertex and its reverse complement and so it saves only half of the overlap (see LowerBoundLength).
-        saved_twice_ += size_t(x == y ? 1 : 2) * overlap;
-        (size_t(x) < n_ ? free_left_ : free_right_) -= 1;
-        if (x != y) (size_t(y) < n_ ? free_left_ : free_right_) -= 1;
+        CountJoin(x, y, overlap, counters);
+    }
+
+    // ----- Joining when the ends are accessed by several threads. -----
+
+    static KMERCAMEL_ALWAYS_INLINE IdT LoadLink(const IdT *links, size_t end) {
+        return __atomic_load_n(&links[end], __ATOMIC_RELAXED);
+    }
+
+    /// Wait for another thread; the count is the number of the previous waits for the same thing.
+    static void Backoff(unsigned &count) {
+        if (++count < 64) threads_detail::Pause();
+        else std::this_thread::yield();
+    }
+
+    /// Lock the given ends, whose numbers are increasing, if their links are the expected ones (which must not be
+    /// LOCKED); otherwise, lock none of them and return false.
+    /// The ends are always locked in the order of their numbers, and a thread waits for an end locked by another
+    /// thread only while holding ends with lower numbers, so the threads cannot wait for each other in a cycle.
+    static bool LockEnds(IdT *links, const IdT *ends, const IdT *expected, int count) {
+        for (int locked = 0; locked < count; ++locked) {
+            unsigned waits = 0;
+            for (;;) {
+                IdT current = expected[locked];
+                if (__atomic_compare_exchange_n(&links[ends[locked]], &current, LOCKED, false,
+                                                __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) break;
+                if (current != LOCKED) {
+                    // The link has changed, so the expected links do not describe the current paths.
+                    for (int i = 0; i < locked; ++i) __atomic_store_n(&links[ends[i]], expected[i], __ATOMIC_RELEASE);
+                    return false;
+                }
+                Backoff(waits);
+            }
+        }
+        return true;
+    }
+
+    /// Join the end x by its prefix with the end y by its suffix if both ends are free and may be joined.
+    ///
+    /// The link of a free end tells which end is the other end of its path, and it changes when that other end is
+    /// joined. A join therefore locks both joined ends and the other ends of their two paths (by replacing their
+    /// links with LOCKED) after reading the links without locking; the locking succeeds only if the links are still
+    /// the same, in which case they describe the two paths correctly. When computing the lower bound, the paths do
+    /// not matter and only the two joined ends are locked.
+    /// The result FORBIDDEN means that the ends were the two ends of the same path (or the same end) at some moment;
+    /// it stays so as long as both are free.
+    JoinResult TryJoin(IdT x, IdT y, int overlap, LevelCounters &counters) {
+        IdT *const links = links_.data();
+        unsigned waits = 0;
+        for (;;) {
+            const IdT x_link = LoadLink(links, x);
+            if (!(x_link & FREE_BIT)) return JoinResult::PREFIX_END_JOINED;
+            const IdT y_link = LoadLink(links, y);
+            if (!(y_link & FREE_BIT)) return JoinResult::SUFFIX_END_JOINED;
+            if (x_link == LOCKED || y_link == LOCKED) {
+                // Another thread is working with one of the ends; wait for what it does.
+                Backoff(waits);
+                continue;
+            }
+            if (lower_bound_) {
+                IdT ends[2] = {std::min(x, y), std::max(x, y)};
+                IdT expected[2] = {x < y ? x_link : y_link, x < y ? y_link : x_link};
+                if (!LockEnds(links, ends, expected, x == y ? 1 : 2)) continue;
+                overlaps_[x] = overlaps_[y] = overlap;
+                __atomic_store_n(&links[x], y, __ATOMIC_RELEASE);
+                __atomic_store_n(&links[y], x, __ATOMIC_RELEASE);
+                CountJoin(x, y, overlap, counters);
+                return JoinResult::JOINED;
+            }
+            if (x == y) return JoinResult::FORBIDDEN;
+            const IdT a = x_link ^ FREE_BIT, b = y_link ^ FREE_BIT;
+            if (a == y) return JoinResult::FORBIDDEN;
+            if (b == x || a == b) {
+                // The two links were read at different moments and do not fit together; read them again.
+                Backoff(waits);
+                continue;
+            }
+            IdT ends[4] = {x, y, a, b};
+            IdT expected[4] = {x_link, y_link, IdT(FREE_BIT | x), IdT(FREE_BIT | y)};
+            // Sort the four ends by a sorting network.
+            auto order = [&](int i, int j) {
+                if (ends[j] < ends[i]) {
+                    std::swap(ends[i], ends[j]);
+                    std::swap(expected[i], expected[j]);
+                }
+            };
+            order(0, 1);
+            order(2, 3);
+            order(0, 2);
+            order(1, 3);
+            order(1, 2);
+            if (!LockEnds(links, ends, expected, 4)) continue;
+            overlaps_[x] = overlaps_[y] = overlap;
+            // Writing the new links also unlocks the ends.
+            __atomic_store_n(&links[x], y, __ATOMIC_RELEASE);
+            __atomic_store_n(&links[y], x, __ATOMIC_RELEASE);
+            __atomic_store_n(&links[a], IdT(FREE_BIT | b), __ATOMIC_RELEASE);
+            __atomic_store_n(&links[b], IdT(FREE_BIT | a), __ATOMIC_RELEASE);
+            CountJoin(x, y, overlap, counters);
+            return JoinResult::JOINED;
+        }
     }
 
     /// Write the progress reports for the overlap lengths down to d which have not been reported yet.
@@ -641,39 +848,97 @@ class GreedyJoiner {
     template <typename E>
     static Run<E> MakeRun(E *entries, size_t count, size_t blocks, BlockPool<E> &pool) {
         Run<E> run;
-        run.count = count;
-        size_t used = (count + pool.block_entries() - 1) / pool.block_entries();
+        const size_t block_entries = pool.block_entries();
         for (size_t i = 0; i < blocks; ++i) {
-            if (i < used) run.blocks.push_back(entries + i * pool.block_entries());
-            else pool.put(entries + i * pool.block_entries());
+            if (i * block_entries < count) run.Add(entries + i * block_entries, std::min(block_entries, count - i * block_entries));
+            else pool.put(entries + i * block_entries);
         }
         return run;
     }
 
-    /// Join the ends with overlap d.
+    /// Return the position of the first entry of the sorted run for which the probe of its key is at least the boundary.
+    template <typename E, typename ProbeF>
+    static RunPosition RunLowerBound(const Run<E> &run, uint64_t boundary, ProbeF &&probe) {
+        size_t low = 0, high = run.blocks.size();
+        // The first block whose last entry is not below the boundary.
+        while (low < high) {
+            size_t middle = (low + high) / 2;
+            if (probe(run.blocks[middle][run.counts[middle] - 1].key) < boundary) low = middle + 1;
+            else high = middle;
+        }
+        RunPosition position;
+        position.block = low;
+        if (low == run.blocks.size()) return position;
+        size_t first = 0, last = run.counts[low];
+        while (first < last) {
+            size_t middle = (first + last) / 2;
+            if (probe(run.blocks[low][middle].key) < boundary) first = middle + 1;
+            else last = middle;
+        }
+        position.offset = first;
+        return position;
+    }
+
+    /// Return increasing values which split the prefixes and the suffixes, compared by their probes, into at most
+    /// the given number of parts with similar numbers of entries.
+    template <typename SEntry, typename PrefixProbeF, typename SuffixProbeF>
+    std::vector<uint64_t> PartBoundaries(const std::vector<Run<SEntry>> &runs, size_t parts,
+                                         PrefixProbeF &&prefix_probe, SuffixProbeF &&suffix_probe) const {
+        // The boundaries are selected from a sample of the entries taken at regular distances.
+        constexpr size_t OVERSAMPLING = 32;
+        const size_t entries = prefix_count_ + TotalCount(runs);
+        std::vector<uint64_t> samples, boundaries;
+        if (entries == 0) return boundaries;
+        const size_t wanted = OVERSAMPLING * parts;
+        const NarrowEntry *P = prefixes_.data();
+        const size_t from_prefixes = size_t((unsigned __int128)wanted * prefix_count_ / entries);
+        for (size_t j = 0; j < from_prefixes; ++j) {
+            samples.push_back(prefix_probe(P[size_t((unsigned __int128)(2 * j + 1) * prefix_count_ / (2 * from_prefixes))].key));
+        }
+        for (const Run<SEntry> &run : runs) {
+            const size_t from_run = size_t((unsigned __int128)wanted * run.count / entries);
+            size_t block = 0, before = 0;
+            for (size_t j = 0; j < from_run; ++j) {
+                const size_t rank = size_t((unsigned __int128)(2 * j + 1) * run.count / (2 * from_run));
+                while (before + run.counts[block] <= rank) before += run.counts[block++];
+                samples.push_back(suffix_probe(run.blocks[block][rank - before].key));
+            }
+        }
+        if (samples.empty()) return boundaries;
+        std::sort(samples.begin(), samples.end());
+        for (size_t i = 1; i < parts; ++i) {
+            const uint64_t boundary = samples[i * samples.size() / parts];
+            if (boundary != 0 && (boundaries.empty() || boundaries.back() < boundary)) boundaries.push_back(boundary);
+        }
+        return boundaries;
+    }
+
+    /// Join the ends with overlap d using the given part of the lists.
     /// The runs of suffixes must be sorted by the suffixes of length d and together contain the suffixes of all free
     /// ends which may be joined by their suffix (and possibly also of some joined ends).
-    /// If keep_suffixes, they are replaced by four runs for the overlap d - 1; otherwise, they are just removed.
+    /// If keep_suffixes, the suffixes of the part are written, as four runs for the overlap d - 1, to its output.
     /// The prefixes and suffixes of the ends which are found to be joined are not removed but just marked as dead;
     /// dead suffixes are removed in the next pass and dead prefixes by CleanupIfNeeded.
-    template <typename SEntry>
-    void LevelPass(const int d, std::vector<Run<SEntry>> &runs, BlockPool<SEntry> &pool, const bool keep_suffixes) {
+    /// The blocks of the runs are returned to the pool by the last part which has used them (users[r][b] is
+    /// the number of the parts which have not finished the block b of the run r).
+    /// CONCURRENT tells whether other parts are being processed at the same time.
+    template <typename SEntry, bool CONCURRENT>
+    void ProcessPart(const int d, const std::vector<Run<SEntry>> &runs, uint32_t *const *users, BlockPool<SEntry> &pool,
+                     const bool keep_suffixes, LevelPart<SEntry> &part) {
         typedef decltype(SEntry::key) SKey;
         constexpr bool wide = !std::is_same<SKey, uint64_t>::value;
         const size_t block_entries = pool.block_entries();
         NarrowEntry *const P = prefixes_.data();
-        const size_t pn = prefix_count_;
+        const size_t pn = part.prefix_end;
         IdT *const links = links_.data();
         uint8_t *const overlaps = overlaps_.data();
-#ifdef KMERCAMEL_GREEDY_STATS
-        auto stats_start = KMERCAMEL_STATS_NOW();
-        const size_t stats_suffixes = TotalCount(runs), stats_free = free_left_ + free_right_;
-#endif
-        // The list of prefixes is followed by prefixes larger than all suffixes.
-        for (size_t i = pn; i < pn + PREFIX_PADDING; ++i) {
-            P[i].key = ~0ULL;
-            P[i].id = DEAD;
-        }
+        // (Kept here and not in the part, so that the threads do not write close to each other.)
+        LevelCounters counters;
+        // The link of an end; with other threads working, it may change at any time.
+        auto link = [links](size_t end) -> IdT {
+            if constexpr (CONCURRENT) return LoadLink(links, end);
+            else return links[end];
+        };
 
         // The part of the prefix and of the suffix of length d which are compared first, called their probes.
         // If wide, these are the first 32 nucleotides, otherwise everything. As the prefixes are stored in the top
@@ -687,8 +952,10 @@ class GreedyJoiner {
         };
 
         // ----- Merging of the runs of suffixes. -----
-        // Entries larger than all suffixes (the keys of up to two entries behind the current one are read).
-        SEntry sentinels[3];
+        // The keys of up to this number of entries behind the current one of a slot are read when merging.
+        constexpr size_t MERGE_LOOKAHEAD = 2;
+        // Entries larger than all suffixes.
+        SEntry sentinels[1 + MERGE_LOOKAHEAD];
         for (SEntry &sentinel : sentinels) {
             sentinel.key = MaxKey(SKey());
             sentinel.id = DEAD;
@@ -696,18 +963,18 @@ class GreedyJoiner {
         // The slots from active on contain the sentinels.
         int active = 0;
         SEntry *cursor[4], *block_end[4];
-        size_t slot_run[4], slot_block[4], slot_rest[4];
+        size_t slot_run[4], slot_block[4];
+        // Start reading the current block of the slot.
+        auto open_block = [&](int slot) {
+            const size_t r = slot_run[slot], block = slot_block[slot];
+            cursor[slot] = runs[r].blocks[block] + (block == part.begin[r].block ? part.begin[r].offset : 0);
+            block_end[slot] = runs[r].blocks[block] + (block == part.end[r].block ? part.end[r].offset : runs[r].counts[block]);
+        };
         for (size_t r = 0; r < runs.size(); ++r) {
-            if (runs[r].count == 0) {
-                for (SEntry *block : runs[r].blocks) pool.put(block);
-                continue;
-            }
-            size_t first = std::min(runs[r].count, block_entries);
+            if (part.begin[r] == part.end[r]) continue;
             slot_run[active] = r;
-            slot_block[active] = 0;
-            slot_rest[active] = runs[r].count - first;
-            cursor[active] = runs[r].blocks[0];
-            block_end[active] = cursor[active] + first;
+            slot_block[active] = part.begin[r].block;
+            open_block(active);
             ++active;
         }
         for (int slot = active; slot < 4; ++slot) cursor[slot] = block_end[slot] = sentinels;
@@ -715,12 +982,14 @@ class GreedyJoiner {
         IdT batch_id[BATCH];
 
         // ----- The output runs of suffixes. -----
-        std::vector<Run<SEntry>> output(4);
         // The place for the next suffix, the block it is in, and the first nucleotide of the suffixes of the block.
         SEntry *out = nullptr, *out_begin = nullptr, *out_end = nullptr;
         int out_char = 0;
         auto close_output_block = [&]() {
-            if (out_begin != nullptr) output[out_char].count += out - out_begin;
+            if (out_begin != nullptr) {
+                if (out != out_begin) part.output[out_char].Add(out_begin, out - out_begin);
+                else pool.put(out_begin);
+            }
             out = out_begin = out_end = nullptr;
         };
 
@@ -752,8 +1021,13 @@ class GreedyJoiner {
         // If wide, the suffix of the group of prefixes and suffixes within the run which is being processed.
         SKey group_key = sentinels[0].key;
         bool have_group = false, group_exhausted = false;
-        size_t dead_prefixes = 0, dead_suffixes = 0;
 
+        // Remove the prefix at the given place of the window, whose end is joined.
+        auto drop_from_window = [&](int i) {
+            P[window[i].position].id = DEAD;
+            ++counters.dead_prefixes;
+            window[i] = window[--window_size];
+        };
         // Move the next free end with the prefix equal to the suffix being processed to the window.
         auto fetch_candidate = [&]() -> bool {
             if constexpr (wide) {
@@ -771,13 +1045,13 @@ class GreedyJoiner {
                     }
                     if (!(prefix == group_key)) break;
                     const size_t position = run_cursor++;
-                    if (links[end] & FREE_BIT) {
+                    if (link(end) & FREE_BIT) {
                         window[window_size].position = position;
                         window[window_size++].end = end;
                         return true;
                     }
                     P[position].id = DEAD;
-                    ++dead_prefixes;
+                    ++counters.dead_prefixes;
                 }
                 group_exhausted = true;
                 return false;
@@ -786,13 +1060,13 @@ class GreedyJoiner {
                     const size_t position = run_cursor++;
                     const IdT end = P[position].id;
                     if (end == DEAD) continue;
-                    if (links[end] & FREE_BIT) {
+                    if (link(end) & FREE_BIT) {
                         window[window_size].position = position;
                         window[window_size++].end = end;
                         return true;
                     }
                     P[position].id = DEAD;
-                    ++dead_prefixes;
+                    ++counters.dead_prefixes;
                 }
                 return false;
             }
@@ -817,35 +1091,54 @@ class GreedyJoiner {
             for (;;) {
                 // Ends in the window might have been joined in the meantime.
                 for (int i = 0; i < window_size;) {
-                    if (links[window[i].end] & FREE_BIT) {
-                        ++i;
-                    } else {
-                        P[window[i].position].id = DEAD;
-                        ++dead_prefixes;
-                        window[i] = window[--window_size];
-                    }
+                    if (link(window[i].end) & FREE_BIT) ++i;
+                    else drop_from_window(i);
                 }
                 // Without a prefix, the suffix stays as it is (even if its end is already joined).
                 if (window_size == 0 && !fetch_candidate()) return;
-                bool joined = !(links[y] & FREE_BIT);
-                for (int i = 0; i < window_size && !joined; ++i) {
-                    if (MayJoin(window[i].end, y)) {
-                        Join(window[i].end, y, d);
-                        P[window[i].position].id = DEAD;
-                        ++dead_prefixes;
-                        window[i] = window[--window_size];
-                        joined = true;
+                bool joined = !(link(y) & FREE_BIT);
+                if constexpr (CONCURRENT) {
+                    for (int i = 0; i < window_size && !joined;) {
+                        switch (TryJoin(window[i].end, y, d, counters)) {
+                            case JoinResult::JOINED:
+                                drop_from_window(i);
+                                joined = true;
+                                break;
+                            case JoinResult::SUFFIX_END_JOINED:
+                                joined = true;
+                                break;
+                            case JoinResult::PREFIX_END_JOINED:
+                                drop_from_window(i);
+                                break;
+                            case JoinResult::FORBIDDEN:
+                                ++i;
+                                break;
+                        }
+                    }
+                } else {
+                    for (int i = 0; i < window_size && !joined; ++i) {
+                        if (MayJoin(window[i].end, y)) {
+                            Join(window[i].end, y, d, counters);
+                            drop_from_window(i);
+                            joined = true;
+                        }
                     }
                 }
                 if (joined) {
                     if (candidate.place != nullptr) {
                         candidate.place->id = DEAD;
-                        ++dead_suffixes;
+                        ++counters.dead_suffixes;
                     }
                     return;
                 }
-                // There are at most two ends with which the end y may not be joined.
-                if (window_size == 3 || !fetch_candidate()) return;
+                // There are at most two free ends with which the end y may not be joined (itself and the other end
+                // of its path). If there are three such ends in the window, the other end of the path has changed while
+                // they were examined, so one of them has been joined and gets removed from the window now.
+                if (window_size == 3) {
+                    if constexpr (CONCURRENT) continue;
+                    else return;
+                }
+                if (!fetch_candidate()) return;
             }
         };
 
@@ -854,16 +1147,18 @@ class GreedyJoiner {
         // and the mask of the remaining ones.
         const unsigned lead_shift = d > 0 ? 2 * d - 2 : 0;
         const uint64_t low_mask = (uint64_t(1) << (lead_shift & 63)) - 1;
-        size_t detect = 0, last_prefetched_run = NO_RUN, last_prefetched = 0;
+        size_t detect = part.prefix_begin, last_prefetched_run = NO_RUN, last_prefetched = 0;
         while (active > 0) {
             // Merge a batch of suffixes.
             size_t count = 0;
             while (count < BATCH && active > 0) {
-                size_t steps = BATCH - count;
-                for (int slot = 0; slot < active; ++slot) {
-                    steps = std::min(steps, size_t(block_end[slot] - cursor[slot]));
+                // The number of entries left in the current block of each slot is at least this number.
+                size_t shortest = block_end[0] - cursor[0];
+                for (int slot = 1; slot < active; ++slot) {
+                    shortest = std::min(shortest, size_t(block_end[slot] - cursor[slot]));
                 }
                 if (active == 1) {
+                    const size_t steps = std::min(BATCH - count, shortest);
                     SEntry *entry = cursor[0];
                     for (size_t i = 0; i < steps; ++i, ++entry) {
                         batch_key[count + i] = entry->key;
@@ -871,9 +1166,21 @@ class GreedyJoiner {
                     }
                     cursor[0] = entry;
                     count += steps;
+                } else if (shortest <= MERGE_LOOKAHEAD) {
+                    // A block is about to end. The loops below read the keys of the entries behind the current ones,
+                    // which must not be done behind the end of a block (the entries there may belong to another
+                    // thread), so the entries are taken one by one until the block ends.
+                    int smallest = 0;
+                    for (int slot = 1; slot < active; ++slot) {
+                        if (cursor[slot]->key < cursor[smallest]->key) smallest = slot;
+                    }
+                    batch_key[count] = cursor[smallest]->key;
+                    batch_id[count] = cursor[smallest]->id;
+                    ++count;
+                    ++cursor[smallest];
                 } else {
+                    const size_t steps = std::min(BATCH - count, shortest - MERGE_LOOKAHEAD);
                     // Which of the slots has the smallest key is unpredictable, so the selection must avoid branches.
-                    // (The keys may be read up to two entries behind a block, in which case they are never used.)
                     if constexpr (!wide) {
                         if (2 * d <= 62) {
                             // Each key is combined with the number of its slot into a word; w0 <= w1 <= w2 <= w3 are
@@ -960,13 +1267,15 @@ class GreedyJoiner {
                         ++slot;
                         continue;
                     }
-                    Run<SEntry> &run = runs[slot_run[slot]];
-                    pool.put(run.blocks[slot_block[slot]]);
-                    if (slot_rest[slot] > 0) {
-                        size_t next = std::min(slot_rest[slot], block_entries);
-                        cursor[slot] = run.blocks[++slot_block[slot]];
-                        block_end[slot] = cursor[slot] + next;
-                        slot_rest[slot] -= next;
+                    const size_t r = slot_run[slot], finished = slot_block[slot];
+                    bool unused;
+                    if constexpr (CONCURRENT) unused = __atomic_sub_fetch(&users[r][finished], 1, __ATOMIC_ACQ_REL) == 0;
+                    else unused = --users[r][finished] == 0;
+                    if (unused) pool.put(runs[r].blocks[finished]);
+                    const RunPosition &end = part.end[r];
+                    if (finished + 1 < end.block || (finished + 1 == end.block && end.offset > 0)) {
+                        slot_block[slot] = finished + 1;
+                        open_block(slot);
                         ++slot;
                     } else {
                         // The run is finished; put the last active one in its place.
@@ -975,7 +1284,6 @@ class GreedyJoiner {
                         block_end[slot] = block_end[active];
                         slot_run[slot] = slot_run[active];
                         slot_block[slot] = slot_block[active];
-                        slot_rest[slot] = slot_rest[active];
                         cursor[active] = block_end[active] = sentinels;
                     }
                 }
@@ -1004,7 +1312,7 @@ class GreedyJoiner {
                     }
                     const uint64_t probe = suffix_probe(batch_key[i]);
                     // Skip the smaller prefixes; mostly, there are at most three of them, which is handled without
-                    // branches (the list of prefixes is followed by PREFIX_PADDING entries larger than any suffix).
+                    // branches (the prefixes of the part are followed by prefixes larger than any suffix of the part).
                     const bool smaller0 = P[position].key < probe, smaller1 = P[position + 1].key < probe,
                                smaller2 = P[position + 2].key < probe, smaller3 = P[position + 3].key < probe;
                     position += size_t(smaller0) + size_t(smaller1) + size_t(smaller2) + size_t(smaller3);
@@ -1027,13 +1335,13 @@ class GreedyJoiner {
                     out_char = int(Extract64(key, lead_shift) & 3);
                     out = out_begin = pool.get();
                     out_end = out + block_entries;
-                    output[out_char].blocks.push_back(out);
                     continue;
                 }
                 ++i;
                 const uint64_t probe = suffix_probe(key);
                 // Dead prefixes at the beginning of the run can be skipped also for the following suffixes.
-                while (detect < pn && P[detect].id == DEAD && P[detect].key - probe <= probe_span) ++detect;
+                // (The prefixes behind the part belong to other threads, so only their keys may be read.)
+                while (detect < pn && P[detect].key - probe <= probe_span && P[detect].id == DEAD) ++detect;
                 if (detect >= pn || P[detect].key - probe > probe_span) continue;
 
                 if (queue_tail - queue_head == QUEUE) resolve(queue[queue_head++ % QUEUE]);
@@ -1042,31 +1350,32 @@ class GreedyJoiner {
                 candidate.end = end;
                 candidate.place = keep_suffixes ? out - 1 : nullptr;
                 candidate.run = detect;
-                KMERCAMEL_PREFETCH(&links[end]);
-                KMERCAMEL_PREFETCH(&overlaps[end]);
+                KMERCAMEL_PREFETCH_WRITE(&links[end]);
+                KMERCAMEL_PREFETCH_WRITE(&overlaps[end]);
                 // The suffix is most likely joined with one of the first prefixes of the run which were not prefetched
                 // for the previous suffixes with the same probe.
                 if (detect != last_prefetched_run) {
                     last_prefetched_run = last_prefetched = detect;
-                } else if (last_prefetched < pn) {
-                    // (The list of prefixes is followed by a dead entry.)
+                } else if (last_prefetched + 1 < pn) {
                     ++last_prefetched;
                 }
                 candidate.prefix = last_prefetched;
-                if (P[last_prefetched].id != DEAD) {
-                    KMERCAMEL_PREFETCH(&links[P[last_prefetched].id]);
-                    KMERCAMEL_PREFETCH(&overlaps[P[last_prefetched].id]);
+                const IdT prefetched_end = P[last_prefetched].id;
+                if (prefetched_end != DEAD) {
+                    KMERCAMEL_PREFETCH_WRITE(&links[prefetched_end]);
+                    KMERCAMEL_PREFETCH_WRITE(&overlaps[prefetched_end]);
                     // If wide, the rest of the prefix is read from the simplitig.
-                    if constexpr (wide) sequences_.prefetch_position(SimplitigOf(P[last_prefetched].id));
+                    if constexpr (wide) sequences_.prefetch_position(SimplitigOf(prefetched_end));
                 }
                 if (queue_tail - queue_head >= QUEUE / 2) {
                     // What was prefetched for the suffix in the middle of the queue should be in the cache by now;
                     // fetch the other ends of the paths of the two ends and, if wide, the simplitig of the prefix.
+                    // (The link of a locked end gives a place behind the links, where prefetching does nothing.)
                     const Candidate &middle = queue[(queue_tail - QUEUE / 2) % QUEUE];
                     const IdT prefix_end = P[middle.prefix].id;
                     if (!lower_bound_) {
-                        KMERCAMEL_PREFETCH(&links[links[middle.end] & ~FREE_BIT]);
-                        if (prefix_end != DEAD) KMERCAMEL_PREFETCH(&links[links[prefix_end] & ~FREE_BIT]);
+                        KMERCAMEL_PREFETCH_WRITE(&links[link(middle.end) & ~FREE_BIT]);
+                        if (prefix_end != DEAD) KMERCAMEL_PREFETCH_WRITE(&links[link(prefix_end) & ~FREE_BIT]);
                     }
                     if constexpr (wide) {
                         if (prefix_end != DEAD) sequences_.prefetch(SimplitigOf(prefix_end));
@@ -1077,7 +1386,103 @@ class GreedyJoiner {
         }
         while (queue_head != queue_tail) resolve(queue[queue_head++ % QUEUE]);
         close_output_block();
-        prefix_tombstones_ += dead_prefixes;
+        part.counters = counters;
+    }
+
+    /// Join the ends with overlap d.
+    /// The runs of suffixes must be sorted by the suffixes of length d and together contain the suffixes of all free
+    /// ends which may be joined by their suffix (and possibly also of some joined ends).
+    /// If keep_suffixes, they are replaced by four runs for the overlap d - 1; otherwise, they are just removed.
+    /// With more threads, the lists are split into parts by the values of the prefixes and suffixes.
+    template <typename SEntry>
+    void LevelPass(const int d, std::vector<Run<SEntry>> &runs, BlockPool<SEntry> &pool, const bool keep_suffixes) {
+        typedef decltype(SEntry::key) SKey;
+        constexpr bool wide = !std::is_same<SKey, uint64_t>::value;
+        NarrowEntry *const P = prefixes_.data();
+        const size_t pn = prefix_count_;
+#ifdef KMERCAMEL_GREEDY_STATS
+        auto stats_start = KMERCAMEL_STATS_NOW();
+        const size_t stats_suffixes = TotalCount(runs), stats_free = free_left_ + free_right_;
+#endif
+        // The list of prefixes is followed by prefixes larger than all suffixes.
+        for (size_t i = pn; i < pn + PREFIX_PADDING; ++i) {
+            P[i].key = ~0ULL;
+            P[i].id = DEAD;
+        }
+
+        // The probes of the prefixes and suffixes (see ProcessPart), by which the lists are split.
+        const unsigned probe_shift = (wide || d == 0) ? 0 : 64 - 2 * d;
+        const uint64_t probe_span = wide ? 0 : d == 0 ? ~uint64_t(0) : (uint64_t(1) << probe_shift) - 1;
+        auto suffix_probe = [d, probe_shift](const SKey &key) -> uint64_t {
+            if constexpr (wide) return Extract64(key, 2 * d - 64);
+            else return d == 0 ? 0 : key << probe_shift;
+        };
+        auto prefix_probe = [probe_span](uint64_t key) -> uint64_t { return key & ~probe_span; };
+        const GreedyParameters &parameters = GreedyParams();
+        size_t wanted_parts = 1;
+        if (Threads() > 1 && d > 0) {
+            wanted_parts = std::min(size_t(Threads()) * std::max<size_t>(parameters.parts_per_thread, 1),
+                                    (pn + TotalCount(runs)) / std::max<size_t>(parameters.part_min_entries, 1));
+        }
+        std::vector<uint64_t> boundaries;
+        if (wanted_parts > 1) boundaries = PartBoundaries(runs, wanted_parts, prefix_probe, suffix_probe);
+        std::vector<LevelPart<SEntry>> parts(boundaries.size() + 1);
+        for (size_t p = 0; p < parts.size(); ++p) {
+            LevelPart<SEntry> &part = parts[p];
+            if (p > 0) {
+                part.prefix_begin = parts[p - 1].prefix_end;
+                for (size_t r = 0; r < runs.size(); ++r) part.begin[r] = parts[p - 1].end[r];
+            }
+            if (p + 1 == parts.size()) {
+                part.prefix_end = pn;
+                for (size_t r = 0; r < runs.size(); ++r) part.end[r].block = runs[r].blocks.size();
+            } else {
+                const uint64_t boundary = boundaries[p];
+                part.prefix_end = std::lower_bound(P, P + pn, boundary, [](const NarrowEntry &entry, uint64_t value) {
+                    return entry.key < value;
+                }) - P;
+                for (size_t r = 0; r < runs.size(); ++r) part.end[r] = RunLowerBound(runs[r], boundary, suffix_probe);
+            }
+        }
+        // The numbers of the parts using each block of the runs.
+        std::vector<RawVector<uint32_t>> users(runs.size());
+        uint32_t *user_pointers[4] = {nullptr, nullptr, nullptr, nullptr};
+        for (size_t r = 0; r < runs.size(); ++r) {
+            users[r].resize(runs[r].blocks.size());
+            if (!runs[r].blocks.empty()) std::memset(users[r].data(), 0, runs[r].blocks.size() * sizeof(uint32_t));
+            user_pointers[r] = users[r].data();
+            for (const LevelPart<SEntry> &part : parts) {
+                if (part.begin[r] == part.end[r]) continue;
+                const size_t last = part.end[r].offset > 0 ? part.end[r].block : part.end[r].block - 1;
+                for (size_t block = part.begin[r].block; block <= last; ++block) ++users[r][block];
+            }
+        }
+
+        if (parts.size() == 1) {
+            ProcessPart<SEntry, false>(d, runs, user_pointers, pool, keep_suffixes, parts[0]);
+        } else {
+            ParallelFor(parts.size(), [&](size_t p, int) {
+                ProcessPart<SEntry, true>(d, runs, user_pointers, pool, keep_suffixes, parts[p]);
+            });
+        }
+
+        // Put the results of the parts together.
+        std::vector<Run<SEntry>> output(4);
+        size_t dead_suffixes = 0;
+        for (LevelPart<SEntry> &part : parts) {
+            for (int c = 0; c < 4; ++c) {
+                Run<SEntry> &from = part.output[c];
+                output[c].blocks.insert(output[c].blocks.end(), from.blocks.begin(), from.blocks.end());
+                output[c].counts.insert(output[c].counts.end(), from.counts.begin(), from.counts.end());
+                output[c].count += from.count;
+            }
+            join_count_ += part.counters.joins;
+            saved_twice_ += part.counters.saved_twice;
+            free_left_ -= part.counters.joined_left;
+            free_right_ -= part.counters.joined_right;
+            prefix_tombstones_ += part.counters.dead_prefixes;
+            dead_suffixes += part.counters.dead_suffixes;
+        }
         suffix_tombstones_ = dead_suffixes;
 
         if (keep_suffixes) runs = std::move(output);
@@ -1085,21 +1490,40 @@ class GreedyJoiner {
 #ifdef KMERCAMEL_GREEDY_STATS
         std::cerr << "  level d=" << d << (wide ? " (wide)" : "") << ": " << pn << " prefixes (" << prefix_tombstones_
                   << " dead), suffixes " << stats_suffixes << " -> " << TotalCount(runs) << " (" << suffix_tombstones_
-                  << " dead), joined ends " << stats_free - free_left_ - free_right_
-                  << ", " << KMERCAMEL_STATS_SINCE(stats_start) << " s" << std::endl;
+                  << " dead), joined ends " << stats_free - free_left_ - free_right_ << ", " << parts.size()
+                  << " parts, " << KMERCAMEL_STATS_SINCE(stats_start) << " s" << std::endl;
 #endif
         ReportProgress(d);
     }
 
+    /// Keep only the prefixes for which keep(entry) holds; the parts of the list are filtered by several threads.
+    template <typename KeepF>
+    void FilterPrefixes(KeepF &&keep) {
+        NarrowEntry *P = prefixes_.data();
+        const size_t parts = RangeParts(prefix_count_, Threads(), GreedyParams().part_min_entries);
+        std::vector<size_t> begins(parts), kept(parts);
+        ParallelRanges(prefix_count_, parts, [&](size_t begin, size_t end, size_t part) {
+            begins[part] = begin;
+            kept[part] = keep(P, begin, end);
+        });
+        size_t total = 0;
+        for (size_t part = 0; part < parts; ++part) {
+            if (begins[part] != total && kept[part]) std::memmove(P + total, P + begins[part], kept[part] * sizeof(NarrowEntry));
+            total += kept[part];
+        }
+        prefix_count_ = total;
+        prefix_tombstones_ = 0;
+    }
+
     /// Remove the prefixes marked as dead.
     void CompactPrefixes() {
-        NarrowEntry *P = prefixes_.data();
-        size_t kept = 0;
-        for (size_t i = 0; i < prefix_count_; ++i) {
-            if (P[i].id != DEAD) P[kept++] = P[i];
-        }
-        prefix_count_ = kept;
-        prefix_tombstones_ = 0;
+        FilterPrefixes([](NarrowEntry *P, size_t begin, size_t end) {
+            size_t kept = begin;
+            for (size_t i = begin; i < end; ++i) {
+                if (P[i].id != DEAD) P[kept++] = P[i];
+            }
+            return kept - begin;
+        });
     }
 
     /// Remove the entries of all ends which are no longer free from the lists.
@@ -1107,22 +1531,21 @@ class GreedyJoiner {
     void Cleanup(std::vector<Run<SEntry>> &runs, BlockPool<SEntry> &pool) {
         const size_t block_entries = pool.block_entries();
         const IdT *links = links_.data();
-        NarrowEntry *P = prefixes_.data();
-        size_t kept = 0;
-        for (size_t i = 0; i < prefix_count_; ++i) {
-            if (i + 16 < prefix_count_ && P[i + 16].id != DEAD) KMERCAMEL_PREFETCH(&links[P[i + 16].id]);
-            if (P[i].id != DEAD && (links[P[i].id] & FREE_BIT)) P[kept++] = P[i];
-        }
-        prefix_count_ = kept;
-        prefix_tombstones_ = 0;
-        for (auto &run : runs) {
+        FilterPrefixes([links](NarrowEntry *P, size_t begin, size_t end) {
+            size_t kept = begin;
+            for (size_t i = begin; i < end; ++i) {
+                if (i + 16 < end && P[i + 16].id != DEAD) KMERCAMEL_PREFETCH(&links[P[i + 16].id]);
+                if (P[i].id != DEAD && (links[P[i].id] & FREE_BIT)) P[kept++] = P[i];
+            }
+            return kept - begin;
+        });
+        ParallelFor(runs.size(), [&](size_t r, int) {
             // Rewrite the run in its own blocks.
-            size_t written = 0, rest = run.count;
-            size_t out_block = 0, out_position = 0;
-            for (size_t block = 0; rest > 0; ++block) {
+            Run<SEntry> &run = runs[r];
+            size_t written = 0, out_block = 0, out_position = 0;
+            for (size_t block = 0; block < run.blocks.size(); ++block) {
                 const SEntry *entries = run.blocks[block];
-                const size_t count = std::min(rest, block_entries);
-                rest -= count;
+                const size_t count = run.counts[block];
                 for (size_t i = 0; i < count; ++i) {
                     if (i + 16 < count && entries[i + 16].id != DEAD) KMERCAMEL_PREFETCH(&links[entries[i + 16].id]);
                     if (entries[i].id == DEAD || !(links[entries[i].id] & FREE_BIT)) continue;
@@ -1134,13 +1557,15 @@ class GreedyJoiner {
                     ++written;
                 }
             }
-            size_t used = (written + block_entries - 1) / block_entries;
+            const size_t used = (written + block_entries - 1) / block_entries;
             while (run.blocks.size() > used) {
                 pool.put(run.blocks.back());
                 run.blocks.pop_back();
             }
+            run.counts.assign(used, uint32_t(block_entries));
+            if (used) run.counts.back() = uint32_t(written - (used - 1) * block_entries);
             run.count = written;
-        }
+        });
         suffix_tombstones_ = 0;
     }
 
@@ -1165,18 +1590,44 @@ class GreedyJoiner {
         }
     }
 
+    /// The number of parts into which the simplitigs are split for creating the lists by several threads.
+    size_t BuildParts() const { return RangeParts(n_, Threads(), GreedyParams().build_min_sequences); }
+
+    /// The maximum size of the working space of a thread for sorting the lists.
+    static size_t SortBufferBytes() {
+        return std::max<size_t>(KMERCAMEL_GREEDY_SORT_BUFFER_BYTES / size_t(Threads()), size_t(1) << 20);
+    }
+
+    /// Given the numbers of the entries of each part (the first index) with each of the 256 values of the highest
+    /// bits, replace them by the positions where the entries of the part with these bits start in the list sorted
+    /// by these bits and then by the parts. Return the positions where the entries with each value start.
+    static std::array<size_t, 257> PartPositions(std::vector<std::array<size_t, 256>> &counts) {
+        std::array<size_t, 257> starts;
+        size_t total = 0;
+        for (int value = 0; value < 256; ++value) {
+            starts[value] = total;
+            for (auto &part : counts) {
+                const size_t count = part[value];
+                part[value] = total;
+                total += count;
+            }
+        }
+        starts[256] = total;
+        return starts;
+    }
+
     /// Call on_prefix(key, end, used) and on_suffix(key, end, used) for the 64-bit prefixes and suffixes of length d
-    /// of the ends of the simplitigs with a free end. Only the calls with used set are for the prefixes and suffixes
-    /// which should be in the lists (the others are there to avoid branches depending on the nucleotides):
-    /// these are those of the free ends and, if canonical, only those which are not larger than their reverse
-    /// complements (this assumes that d = k - 1 <= 32 in the bidirectional model).
+    /// of the ends of the simplitigs from begin to end - 1 with a free end. Only the calls with used set are for the
+    /// prefixes and suffixes which should be in the lists (the others are there to avoid branches depending on the
+    /// nucleotides): these are those of the free ends and, if canonical, only those which are not larger than their
+    /// reverse complements (this assumes that d = k - 1 <= 32 in the bidirectional model).
     template <typename PrefixF, typename SuffixF>
-    void ForEachNarrowEntry(int d, bool canonical, PrefixF &&on_prefix, SuffixF &&on_suffix) const {
+    void ForEachNarrowEntry(size_t begin, size_t end, int d, bool canonical, PrefixF &&on_prefix, SuffixF &&on_suffix) const {
         const int prefix_length = std::min(m_, 32);
         const unsigned prefix_shift = prefix_length ? 64 - 2 * prefix_length : 0;
         const uint64_t suffix_mask = d < 32 ? (1ULL << (2 * d)) - 1 : ~0ULL;
         const bool all = !canonical;
-        for (size_t i = 0; i < n_; ++i) {
+        for (size_t i = begin; i < end; ++i) {
             const IdT left = i, right = i + n_;
             const bool use_left = IsFree(left), use_right = IsFree(right);
             if (!use_left && !use_right) continue;
@@ -1201,20 +1652,25 @@ class GreedyJoiner {
     }
 
     /// Create the sorted lists of the 64-bit prefixes and suffixes of length d of the free ends.
+    /// The entries are first distributed by their highest eight bits (each thread going through a part of
+    /// the simplitigs), and the entries with the same highest bits are then sorted by the threads.
     void BuildNarrowLists(int d, bool canonical, std::vector<Run<NarrowEntry>> &runs, BlockPool<NarrowEntry> &pool) {
 #ifdef KMERCAMEL_GREEDY_STATS
         auto stats_start = KMERCAMEL_STATS_NOW();
 #endif
-        // The entries are first distributed by the highest eight bits.
         const int suffix_shift = std::max(0, 2 * d - 8);
-        size_t prefix_starts[257] = {}, suffix_starts[257] = {};
-        ForEachNarrowEntry(d, canonical,
-                [&](uint64_t key, IdT, bool used) { prefix_starts[(key >> 56) + 1] += used; },
-                [&](uint64_t key, IdT, bool used) { suffix_starts[(key >> suffix_shift) + 1] += used; });
-        for (int i = 0; i < 256; ++i) {
-            prefix_starts[i + 1] += prefix_starts[i];
-            suffix_starts[i + 1] += suffix_starts[i];
-        }
+        const size_t parts = BuildParts();
+        std::vector<std::array<size_t, 256>> prefix_positions(parts), suffix_positions(parts);
+        ParallelRanges(n_, parts, [&](size_t begin, size_t end, size_t part) {
+            std::array<size_t, 256> prefix_counts{}, suffix_counts{};
+            ForEachNarrowEntry(begin, end, d, canonical,
+                    [&](uint64_t key, IdT, bool used) { prefix_counts[key >> 56] += used; },
+                    [&](uint64_t key, IdT, bool used) { suffix_counts[key >> suffix_shift] += used; });
+            prefix_positions[part] = prefix_counts;
+            suffix_positions[part] = suffix_counts;
+        });
+        const std::array<size_t, 257> prefix_starts = PartPositions(prefix_positions);
+        const std::array<size_t, 257> suffix_starts = PartPositions(suffix_positions);
         const size_t prefix_total = prefix_starts[256], suffix_total = suffix_starts[256];
         prefixes_.clear();
         prefixes_.resize(prefix_total + PREFIX_PADDING);
@@ -1223,32 +1679,34 @@ class GreedyJoiner {
         size_t blocks = (suffix_total + pool.block_entries() - 1) / pool.block_entries();
         if (blocks == 0) blocks = 1;
         NarrowEntry *P = prefixes_.data(), *S = pool.allocate(blocks);
-        size_t prefix_positions[256], suffix_positions[256];
-        std::copy(prefix_starts, prefix_starts + 256, prefix_positions);
-        std::copy(suffix_starts, suffix_starts + 256, suffix_positions);
-        // An entry which is not used is written to a place outside of the lists.
-        NarrowEntry unused;
-        auto place = [&unused](NarrowEntry *list, size_t &position, uint64_t key, IdT end, bool used) {
-            const uintptr_t outside = reinterpret_cast<uintptr_t>(&unused), inside = reinterpret_cast<uintptr_t>(list + position);
-            NarrowEntry *entry = reinterpret_cast<NarrowEntry *>(outside ^ ((outside ^ inside) & (uintptr_t(0) - uintptr_t(used))));
-            entry->key = key;
-            entry->id = end;
-            position += used;
-        };
-        ForEachNarrowEntry(d, canonical,
-                [&](uint64_t key, IdT end, bool used) { place(P, prefix_positions[key >> 56], key, end, used); },
-                [&](uint64_t key, IdT end, bool used) { place(S, suffix_positions[key >> suffix_shift], key, end, used); });
+        ParallelRanges(n_, parts, [&](size_t begin, size_t end, size_t part) {
+            std::array<size_t, 256> prefix_position = prefix_positions[part], suffix_position = suffix_positions[part];
+            // An entry which is not used is written to a place outside of the lists.
+            NarrowEntry unused;
+            auto place = [&unused](NarrowEntry *list, size_t &position, uint64_t key, IdT end, bool used) {
+                const uintptr_t outside = reinterpret_cast<uintptr_t>(&unused), inside = reinterpret_cast<uintptr_t>(list + position);
+                NarrowEntry *entry = reinterpret_cast<NarrowEntry *>(outside ^ ((outside ^ inside) & (uintptr_t(0) - uintptr_t(used))));
+                entry->key = key;
+                entry->id = end;
+                position += used;
+            };
+            ForEachNarrowEntry(begin, end, d, canonical,
+                    [&](uint64_t key, IdT end, bool used) { place(P, prefix_position[key >> 56], key, end, used); },
+                    [&](uint64_t key, IdT end, bool used) { place(S, suffix_position[key >> suffix_shift], key, end, used); });
+        });
 #ifdef KMERCAMEL_GREEDY_STATS
         std::cerr << "  build d=" << d << ": " << prefix_total << " prefixes, " << suffix_total << " suffixes, "
                   << KMERCAMEL_STATS_SINCE(stats_start) << " s";
         stats_start = KMERCAMEL_STATS_NOW();
 #endif
         const int prefix_low_bit = 64 - 2 * std::min(m_, 32);
-        RawVector<NarrowEntry> buffer;
-        for (int i = 0; i < 256; ++i) {
-            RadixSort(P + prefix_starts[i], prefix_starts[i + 1] - prefix_starts[i], 56, prefix_low_bit, buffer);
-            RadixSort(S + suffix_starts[i], suffix_starts[i + 1] - suffix_starts[i], suffix_shift, 0, buffer);
-        }
+        const size_t buffer_bytes = SortBufferBytes();
+        std::vector<RawVector<NarrowEntry>> buffers(Threads());
+        ParallelFor(512, [&](size_t task, int thread) {
+            const size_t i = task / 2;
+            if (task % 2 == 0) RadixSort(P + prefix_starts[i], prefix_starts[i + 1] - prefix_starts[i], 56, prefix_low_bit, buffers[thread], buffer_bytes);
+            else RadixSort(S + suffix_starts[i], suffix_starts[i + 1] - suffix_starts[i], suffix_shift, 0, buffers[thread], buffer_bytes);
+        });
 #ifdef KMERCAMEL_GREEDY_STATS
         std::cerr << ", sorting " << KMERCAMEL_STATS_SINCE(stats_start) << " s" << std::endl;
 #endif
@@ -1258,7 +1716,7 @@ class GreedyJoiner {
 
     /// Join the ends with the overlaps from d down to 0, where d <= 32.
     void NarrowPhase(int d) {
-        BlockPool<NarrowEntry> pool(BLOCK_ENTRIES);
+        BlockPool<NarrowEntry> pool(std::max<size_t>(GreedyParams().block_entries, 1));
         std::vector<Run<NarrowEntry>> runs;
         BuildNarrowLists(d, false, runs, pool);
         for (; d >= 0; --d) {
@@ -1270,19 +1728,19 @@ class GreedyJoiner {
     }
 
     /// Call on_prefix(key, end) and on_suffix(key, end) for the first 32 nucleotides of the prefixes
-    /// and for the suffixes of length d > 32 of the free ends.
+    /// and for the suffixes of length d > 32 of the free ends of the simplitigs from begin to end - 1.
     /// If canonical, do so only for the prefixes and suffixes which are not larger than their reverse complements;
     /// this assumes that d = k - 1 in the bidirectional model.
     template <int W, typename PrefixF, typename SuffixF>
-    void ForEachWideEntry(int d, bool canonical, PrefixF &&on_prefix, SuffixF &&on_suffix) const {
-        for (size_t i = 0; i < n_; ++i) {
+    void ForEachWideEntry(size_t begin, size_t end, int d, bool canonical, PrefixF &&on_prefix, SuffixF &&on_suffix) const {
+        for (size_t i = begin; i < end; ++i) {
             const IdT left = i, right = i + n_;
             const bool use_left = IsFree(left), use_right = IsFree(right);
             if (!use_left && !use_right) continue;
-            const uint64_t offset = sequences_.offset(i), end = offset + sequences_.length(i);
+            const uint64_t offset = sequences_.offset(i), sequence_end = offset + sequences_.length(i);
             if (!complements_) {
                 if (use_left) on_prefix(sequences_.get64(offset, 32), left);
-                if (use_right) on_suffix(FetchWide<W>(sequences_, end - d, d), right);
+                if (use_right) on_suffix(FetchWide<W>(sequences_, sequence_end - d, d), right);
                 continue;
             }
             if (use_left) {
@@ -1298,13 +1756,13 @@ class GreedyJoiner {
             }
             if (use_right) {
                 bool as_prefix = true, as_suffix = true;
-                WideKey<W> suffix = FetchWide<W>(sequences_, end - d, d);
+                WideKey<W> suffix = FetchWide<W>(sequences_, sequence_end - d, d);
                 if (canonical) {
-                    WideKey<W> prefix = FetchWideReverseComplement<W>(sequences_, end - d, d);
+                    WideKey<W> prefix = FetchWideReverseComplement<W>(sequences_, sequence_end - d, d);
                     as_prefix = prefix <= suffix;
                     as_suffix = suffix <= prefix;
                 }
-                if (as_prefix) on_prefix(ReverseComplement64(sequences_.get64(end - 32, 32), 32), right);
+                if (as_prefix) on_prefix(ReverseComplement64(sequences_.get64(sequence_end - 32, 32), 32), right);
                 if (as_suffix) on_suffix(suffix, right);
             }
         }
@@ -1319,14 +1777,18 @@ class GreedyJoiner {
         auto stats_start = KMERCAMEL_STATS_NOW();
 #endif
         const int suffix_shift = 2 * d - 8;
-        size_t prefix_starts[257] = {}, suffix_starts[257] = {};
-        ForEachWideEntry<W>(d, canonical,
-                [&](uint64_t key, IdT) { ++prefix_starts[(key >> 56) + 1]; },
-                [&](const WideKey<W> &key, IdT) { ++suffix_starts[(Extract64(key, suffix_shift) & 0xFF) + 1]; });
-        for (int i = 0; i < 256; ++i) {
-            prefix_starts[i + 1] += prefix_starts[i];
-            suffix_starts[i + 1] += suffix_starts[i];
-        }
+        const size_t parts = BuildParts();
+        std::vector<std::array<size_t, 256>> prefix_positions(parts), suffix_positions(parts);
+        ParallelRanges(n_, parts, [&](size_t begin, size_t end, size_t part) {
+            std::array<size_t, 256> prefix_counts{}, suffix_counts{};
+            ForEachWideEntry<W>(begin, end, d, canonical,
+                    [&](uint64_t key, IdT) { ++prefix_counts[key >> 56]; },
+                    [&](const WideKey<W> &key, IdT) { ++suffix_counts[Extract64(key, suffix_shift) & 0xFF]; });
+            prefix_positions[part] = prefix_counts;
+            suffix_positions[part] = suffix_counts;
+        });
+        const std::array<size_t, 257> prefix_starts = PartPositions(prefix_positions);
+        const std::array<size_t, 257> suffix_starts = PartPositions(suffix_positions);
         const size_t prefix_total = prefix_starts[256], suffix_total = suffix_starts[256];
         prefixes_.clear();
         prefixes_.resize(prefix_total + PREFIX_PADDING);
@@ -1336,60 +1798,76 @@ class GreedyJoiner {
         if (blocks == 0) blocks = 1;
         NarrowEntry *P = prefixes_.data();
         WideEntry *S = pool.allocate(blocks);
-        size_t prefix_positions[256], suffix_positions[256];
-        std::copy(prefix_starts, prefix_starts + 256, prefix_positions);
-        std::copy(suffix_starts, suffix_starts + 256, suffix_positions);
-        ForEachWideEntry<W>(d, canonical,
-                [&](uint64_t key, IdT end) {
-                    NarrowEntry &entry = P[prefix_positions[key >> 56]++];
-                    entry.key = key;
-                    entry.id = end;
-                },
-                [&](const WideKey<W> &key, IdT end) {
-                    WideEntry &entry = S[suffix_positions[Extract64(key, suffix_shift) & 0xFF]++];
-                    entry.key = key;
-                    entry.id = end;
-                });
+        ParallelRanges(n_, parts, [&](size_t begin, size_t end, size_t part) {
+            std::array<size_t, 256> prefix_position = prefix_positions[part], suffix_position = suffix_positions[part];
+            ForEachWideEntry<W>(begin, end, d, canonical,
+                    [&](uint64_t key, IdT id) {
+                        NarrowEntry &entry = P[prefix_position[key >> 56]++];
+                        entry.key = key;
+                        entry.id = id;
+                    },
+                    [&](const WideKey<W> &key, IdT id) {
+                        WideEntry &entry = S[suffix_position[Extract64(key, suffix_shift) & 0xFF]++];
+                        entry.key = key;
+                        entry.id = id;
+                    });
+        });
 #ifdef KMERCAMEL_GREEDY_STATS
         std::cerr << "  build d=" << d << " (wide): " << prefix_total << " prefixes, " << suffix_total << " suffixes, "
                   << KMERCAMEL_STATS_SINCE(stats_start) << " s";
         stats_start = KMERCAMEL_STATS_NOW();
 #endif
         {
-            RawVector<NarrowEntry> prefix_buffer;
-            RawVector<WideEntry> suffix_buffer;
-            for (int i = 0; i < 256; ++i) {
-                RadixSort(P + prefix_starts[i], prefix_starts[i + 1] - prefix_starts[i], 56, 0, prefix_buffer);
-                RadixSort(S + suffix_starts[i], suffix_starts[i + 1] - suffix_starts[i], suffix_shift, 0, suffix_buffer);
-            }
+            const size_t buffer_bytes = SortBufferBytes();
+            std::vector<RawVector<NarrowEntry>> prefix_buffers(Threads());
+            std::vector<RawVector<WideEntry>> suffix_buffers(Threads());
+            ParallelFor(512, [&](size_t task, int thread) {
+                const size_t i = task / 2;
+                if (task % 2 == 0) RadixSort(P + prefix_starts[i], prefix_starts[i + 1] - prefix_starts[i], 56, 0, prefix_buffers[thread], buffer_bytes);
+                else RadixSort(S + suffix_starts[i], suffix_starts[i + 1] - suffix_starts[i], suffix_shift, 0, suffix_buffers[thread], buffer_bytes);
+            });
         }
 #ifdef KMERCAMEL_GREEDY_STATS
         std::cerr << ", sorting " << KMERCAMEL_STATS_SINCE(stats_start) << " s";
         stats_start = KMERCAMEL_STATS_NOW();
 #endif
-        // Sort the prefixes with the same first 32 nucleotides by the rest.
+        // Sort the prefixes with the same first 32 nucleotides by the rest; the list is split among the threads
+        // at places where the first 32 nucleotides change.
         // (The simplitigs of the following prefixes are prefetched; first their positions and then their nucleotides.)
-        constexpr size_t AHEAD = 16;
-        size_t prefetched = 0;
-        std::vector<std::pair<WideKey<W>, NarrowEntry>> ties;
-        for (size_t begin = 0; begin < prefix_total;) {
-            size_t end = begin + 1;
-            while (end < prefix_total && P[end].key == P[begin].key) ++end;
-            for (; prefetched < std::min(end + 2 * AHEAD, prefix_total); ++prefetched) {
-                sequences_.prefetch_position(SimplitigOf(P[prefetched].id));
-                if (prefetched >= AHEAD) sequences_.prefetch(SimplitigOf(P[prefetched - AHEAD].id));
+        const size_t tie_parts = RangeParts(prefix_total, Threads(), GreedyParams().part_min_entries);
+        std::vector<size_t> tie_begins(tie_parts + 1, prefix_total);
+        for (size_t part = 0; part < tie_parts; ++part) {
+            size_t begin = prefix_total / tie_parts * part + std::min(part, prefix_total % tie_parts);
+            if (part > 0) {
+                begin = std::max(begin, tie_begins[part - 1]);
+                while (begin < prefix_total && begin > 0 && P[begin].key == P[begin - 1].key) ++begin;
             }
-            if (end - begin > 1) {
-                ties.clear();
-                for (size_t i = begin; i < end; ++i) ties.emplace_back(WidePrefix<W>(P[i].id, m_), P[i]);
-                std::sort(ties.begin(), ties.end(),
-                          [](const std::pair<WideKey<W>, NarrowEntry> &a, const std::pair<WideKey<W>, NarrowEntry> &b) {
-                              return a.first < b.first;
-                          });
-                for (size_t i = begin; i < end; ++i) P[i] = ties[i - begin].second;
-            }
-            begin = end;
+            tie_begins[part] = begin;
         }
+        ParallelFor(tie_parts, [&](size_t part, int) {
+            constexpr size_t AHEAD = 16;
+            const size_t part_end = tie_begins[part + 1];
+            size_t prefetched = tie_begins[part];
+            std::vector<std::pair<WideKey<W>, NarrowEntry>> ties;
+            for (size_t begin = tie_begins[part]; begin < part_end;) {
+                size_t end = begin + 1;
+                while (end < part_end && P[end].key == P[begin].key) ++end;
+                for (; prefetched < std::min(end + 2 * AHEAD, part_end); ++prefetched) {
+                    sequences_.prefetch_position(SimplitigOf(P[prefetched].id));
+                    if (prefetched >= tie_begins[part] + AHEAD) sequences_.prefetch(SimplitigOf(P[prefetched - AHEAD].id));
+                }
+                if (end - begin > 1) {
+                    ties.clear();
+                    for (size_t i = begin; i < end; ++i) ties.emplace_back(WidePrefix<W>(P[i].id, m_), P[i]);
+                    std::sort(ties.begin(), ties.end(),
+                              [](const std::pair<WideKey<W>, NarrowEntry> &a, const std::pair<WideKey<W>, NarrowEntry> &b) {
+                                  return a.first < b.first;
+                              });
+                    for (size_t i = begin; i < end; ++i) P[i] = ties[i - begin].second;
+                }
+                begin = end;
+            }
+        });
 #ifdef KMERCAMEL_GREEDY_STATS
         std::cerr << ", sorting prefixes by the rest " << KMERCAMEL_STATS_SINCE(stats_start) << " s" << std::endl;
 #endif
@@ -1402,7 +1880,7 @@ class GreedyJoiner {
     void WidePhase() {
         typedef Entry<WideKey<W>, IdT> WideEntry;
         // Blocks of a similar size in bytes as for the 64-bit suffixes.
-        const size_t block_entries = std::max<size_t>(1, BLOCK_ENTRIES * sizeof(NarrowEntry) / sizeof(WideEntry));
+        const size_t block_entries = std::max<size_t>(1, GreedyParams().block_entries * sizeof(NarrowEntry) / sizeof(WideEntry));
         int d = m_;
         if (complements_) {
             BlockPool<WideEntry> pool(block_entries);
@@ -1429,11 +1907,16 @@ public:
               lower_bound_(lower_bound), free_left_(sequences.size()), free_right_(sequences.size()), reported_d_(k) {
         links_.resize(2 * n_);
         overlaps_.resize(2 * n_);
-        for (size_t i = 0; i < n_; ++i) {
-            links_[i] = FREE_BIT | IdT(i + n_);
-            links_[i + n_] = FREE_BIT | IdT(i);
-        }
-        if (n_) std::memset(overlaps_.data(), SimplitigJoins::FREE, 2 * n_);
+        ParallelRanges(n_, BuildParts(), [&](size_t begin, size_t end, size_t) {
+            for (size_t i = begin; i < end; ++i) {
+                links_[i] = FREE_BIT | IdT(i + n_);
+                links_[i + n_] = FREE_BIT | IdT(i);
+            }
+            if (begin < end) {
+                std::memset(overlaps_.data() + begin, SimplitigJoins::FREE, end - begin);
+                std::memset(overlaps_.data() + n_ + begin, SimplitigJoins::FREE, end - begin);
+            }
+        });
     }
 
     SimplitigJoins Compute() {
@@ -1447,7 +1930,7 @@ public:
         } else if (complements_) {
             {
                 // For the largest overlap, each pair of ends is found exactly once using the canonical k-1-mers.
-                BlockPool<NarrowEntry> pool(BLOCK_ENTRIES);
+                BlockPool<NarrowEntry> pool(std::max<size_t>(GreedyParams().block_entries, 1));
                 std::vector<Run<NarrowEntry>> runs;
                 BuildNarrowLists(m_, true, runs, pool);
                 LevelPass(m_, runs, pool, false);
@@ -1478,11 +1961,67 @@ inline SimplitigJoins OverlapHamiltonianPath(const PackedSequences &simplitigs, 
     for (size_t i = 0; i < simplitigs.size(); ++i) {
         if (simplitigs.length(i) < (size_t)k) throw std::invalid_argument("simplitigs must have at least k nucleotides");
     }
-    if (!force_wide_ids && simplitigs.size() <= (size_t(1) << 30)) {
+    // (With 32-bit numbers of the ends, the largest one is not used; see GreedyJoiner::LOCKED.)
+    if (!force_wide_ids && simplitigs.size() < (size_t(1) << 30)) {
         return greedy_detail::GreedyJoiner<uint32_t>(simplitigs, k, complements, lower_bound).Compute();
     }
     return greedy_detail::GreedyJoiner<uint64_t>(simplitigs, k, complements, lower_bound).Compute();
 }
+
+/// The simplitigs in their order on the path given by the joins.
+/// If reverse complements are considered and there are thus two paths which are reverse complements of one another,
+/// this is the path starting in the end with the lowest index.
+class SimplitigPath {
+    const SimplitigJoins &joins_;
+    SimplitigJoins::Order order_;
+public:
+    SimplitigPath(const SimplitigJoins &joins, bool complements) : joins_(joins) {
+        // Find the vertex in the overlap graph with in-degree 0.
+        const size_t vertices = joins.size() * (1 + complements);
+        size_t start = 0;
+        while (start < vertices && !joins.is_free(start)) ++start;
+        if (start == vertices) throw std::invalid_argument("the joins do not form a path");
+        order_ = joins.PathOrder(start);
+    }
+
+    /// The number of simplitigs.
+    size_t size() const { return joins_.size(); }
+
+    /// Call visit(index of the simplitig, whether it is reverse complemented, its overlap with the previous simplitig,
+    /// its overlap with the next simplitig) for the simplitigs at the positions from begin to end - 1 of the path.
+    /// The overlap is -1 for the first and the last simplitig of the path, respectively.
+    /// If the simplitigs are given, they are brought to the cache before they are visited.
+    template <typename VisitF>
+    void ForEach(size_t begin, size_t end, VisitF &&visit, const PackedSequences *simplitigs = nullptr) const {
+        const size_t n = joins_.size();
+        // How many simplitigs ahead to get the overlap and the position of a simplitig, and the simplitig itself.
+        constexpr size_t AHEAD_FAR = KMERCAMEL_AHEAD_FAR, AHEAD_NEAR = KMERCAMEL_AHEAD_NEAR;
+        // The overlap with the previous simplitig is stored at the end through which the simplitig is entered.
+        int previous_overlap = begin > 0 && begin < end ? joins_.overlap(order_[begin]) : -1;
+        for (size_t i = begin; i < end; ++i) {
+            if (i + AHEAD_FAR < n) {
+                size_t ahead = order_[i + AHEAD_FAR];
+                joins_.prefetch_overlap(ahead);
+                if (simplitigs != nullptr) simplitigs->prefetch_position(ahead < n ? ahead : ahead - n);
+            }
+            if (simplitigs != nullptr && i + AHEAD_NEAR < n) {
+                size_t ahead = order_[i + AHEAD_NEAR];
+                simplitigs->prefetch(ahead < n ? ahead : ahead - n);
+            }
+            const size_t vertex = order_[i];
+            const int next_overlap = i + 1 < n ? joins_.overlap(order_[i + 1]) : -1;
+            visit(vertex < n ? vertex : vertex - n, vertex >= n, previous_overlap, next_overlap);
+            previous_overlap = next_overlap;
+        }
+    }
+
+    /// Call visit(index of the simplitig, whether it is reverse complemented) for the simplitig at the given position.
+    template <typename VisitF>
+    void At(size_t position, VisitF &&visit) const {
+        const size_t n = joins_.size(), vertex = order_[position];
+        visit(vertex < n ? vertex : vertex - n, vertex >= n);
+    }
+};
 
 /// Call visit(index of the simplitig, whether it is reverse complemented, its overlap with the previous simplitig,
 /// its overlap with the next simplitig) for the simplitigs in the order of the path given by the joins.
@@ -1492,76 +2031,12 @@ inline SimplitigJoins OverlapHamiltonianPath(const PackedSequences &simplitigs, 
 /// If the simplitigs are given, they are brought to the cache before they are visited.
 template <typename VisitF>
 void ForEachSimplitigOnPath(const SimplitigJoins &joins, bool complements, VisitF &&visit, const PackedSequences *simplitigs = nullptr) {
-    const size_t n = joins.size();
-    // Find the vertex in the overlap graph with in-degree 0.
-    size_t vertices = n * (1 + complements);
-    size_t start = 0;
-    while (start < vertices && !joins.is_free(start)) ++start;
-    if (start == vertices) throw std::invalid_argument("the joins do not form a path");
-    const SimplitigJoins::Order order = joins.PathOrder(start);
-    // How many simplitigs ahead to get the overlap and the position of a simplitig, and the simplitig itself.
-    constexpr size_t AHEAD_FAR = KMERCAMEL_AHEAD_FAR, AHEAD_NEAR = KMERCAMEL_AHEAD_NEAR;
-    int previous_overlap = -1;
-    // Move from the first simplitig to the last one, which has no successor.
-    for (size_t i = 0; i < n; ++i) {
-        if (i + AHEAD_FAR < n) {
-            size_t ahead = order[i + AHEAD_FAR];
-            joins.prefetch_overlap(ahead);
-            if (simplitigs != nullptr) simplitigs->prefetch_position(ahead < n ? ahead : ahead - n);
-        }
-        if (simplitigs != nullptr && i + AHEAD_NEAR < n) {
-            size_t ahead = order[i + AHEAD_NEAR];
-            simplitigs->prefetch(ahead < n ? ahead : ahead - n);
-        }
-        const size_t vertex = order[i];
-        // The overlap with the next simplitig is stored at the end through which the next simplitig is entered.
-        const int next_overlap = i + 1 < n ? joins.overlap(order[i + 1]) : -1;
-        visit(vertex < n ? vertex : vertex - n, vertex >= n, previous_overlap, next_overlap);
-        previous_overlap = next_overlap;
-    }
+    SimplitigPath path(joins, complements);
+    path.ForEach(0, path.size(), visit, simplitigs);
 }
 
 namespace greedy_detail {
-    /// A buffer for writing to a stream in large blocks.
-    class OutputBuffer {
-        std::ostream &stream_;
-        RawVector<char> buffer_;
-        size_t used_ = 0;
-    public:
-        explicit OutputBuffer(std::ostream &stream, size_t capacity = 1 << 18) : stream_(stream), buffer_(capacity) {}
-        OutputBuffer(const OutputBuffer &) = delete;
-        OutputBuffer &operator=(const OutputBuffer &) = delete;
-        ~OutputBuffer() { flush(); }
-        void flush() {
-            if (used_) stream_.write(buffer_.data(), used_);
-            used_ = 0;
-        }
-        /// Return a place for writing the given number of characters, which then count as written.
-        /// Up to the given number of other characters may be written behind them (and overwritten later).
-        char *reserve(size_t length, size_t overrun = 0) {
-            if (buffer_.size() - used_ < length + overrun) {
-                flush();
-                if (buffer_.size() < length + overrun) buffer_.resize(length + overrun);
-            }
-            char *place = buffer_.data() + used_;
-            used_ += length;
-            return place;
-        }
-        void fill(char c, size_t length) {
-            if (length <= 64) {
-                // Short runs are written in pieces of a fixed size, which is faster than for a general size.
-                char *place = reserve(length, 16);
-                for (size_t i = 0; i < length; i += 16) std::memset(place + i, c, 16);
-                return;
-            }
-            while (length > 0) {
-                size_t part = std::min(length, buffer_.size());
-                std::memset(reserve(part), c, part);
-                length -= part;
-            }
-        }
-        void put(char c) { *reserve(1) = c; }
-    };
+    using ::OutputBuffer;
 
     inline void ToLowerCase(char *chars, size_t length) {
         for (size_t i = 0; i < length; ++i) chars[i] |= 0x20;
@@ -1576,81 +2051,133 @@ namespace greedy_detail {
         if (!reversed) simplitigs.decode_overrunning(simplitigs.offset(index) + from, to - from, out);
         else simplitigs.decode_reverse_complement_overrunning(simplitigs.offset(index) + simplitigs.length(index) - to, to - from, out);
     }
+
+    /// The number of simplitigs whose output is formatted at once by a thread, and whether it is worth using more threads.
+    inline size_t PathBatchSize(const PackedSequences &simplitigs) {
+        constexpr size_t TARGET_CHARACTERS = size_t(1) << 19;
+        const size_t average = simplitigs.total_length() / std::max<size_t>(simplitigs.size(), 1) + 1;
+        return std::min<size_t>(std::max<size_t>(TARGET_CHARACTERS / average, 1), size_t(1) << 16);
+    }
+    inline bool WritePathInBatches(const PackedSequences &simplitigs) {
+        return Threads() > 1 && simplitigs.size() >= KMERCAMEL_PATH_ORDER_MIN_SIZE;
+    }
+
+    using ::WriteInBatches;
 }
 
 /// Construct the superstring and its mask from the given joins of simplitigs forming a path in the overlap graph.
 /// If reverse complements are considered and the path thus consists of two paths which are reverse complements of
 /// one another, return only one of them.
 /// If maskf is given, output there also the superstring with the mask maximizing the number of ones.
+/// With more threads, the output for consecutive parts of the path is prepared by the threads and written in order.
 template <typename kmer_t, typename kh_wrapper_t >
-size_t SuperstringFromPath(kh_wrapper_t wrapper, kmer_t kmerType, const SimplitigJoins &joins, const PackedSequences &simplitigs,
+size_t SuperstringFromPath(kh_wrapper_t, kmer_t, const SimplitigJoins &joins, const PackedSequences &simplitigs,
                            std::ostream& of, std::ostream *maskf, const int k, const bool complements) {
     using greedy_detail::OutputBuffer;
-    size_t length = 0;
-    MaskStatistics min_stats, max_stats;
+    /// The results for a part of the path.
+    struct Part {
+        size_t length = 0;
+        MaskStatistics min_stats, max_stats;
+    };
+    Part total;
+    auto add_part = [&total](Part &part) {
+        total.length += part.length;
+        total.min_stats.Append(part.min_stats);
+        total.max_stats.Append(part.max_stats);
+    };
+    const SimplitigPath path(joins, complements);
+    const size_t n = path.size();
+    const bool batches = greedy_detail::WritePathInBatches(simplitigs);
     if (maskf == nullptr) {
-        OutputBuffer out(of);
-        ForEachSimplitigOnPath(joins, complements, [&](size_t index, bool reversed, int, int next_overlap) {
-            size_t simplitig_length = simplitigs.length(index);
-            // All nucleotides are printed except for those overlapping with the next simplitig.
-            size_t printed = simplitig_length - std::max(next_overlap, 0);
-            size_t masked = simplitig_length - k + 1;
-            char *place = out.reserve(printed, greedy_detail::DECODE_OVERRUN);
-            greedy_detail::DecodeSimplitig(simplitigs, index, reversed, 0, printed, place);
-            greedy_detail::ToLowerCase(place + masked, printed - masked);
-            min_stats.Add(true, masked);
-            min_stats.Add(false, printed - masked);
-            length += printed;
-        }, &simplitigs);
-        out.flush();
-        WriteSuperstringLog(length, "min-one", min_stats);
-        return length;
+        // Write the simplitigs at the given positions of the path.
+        auto format = [&](size_t begin, size_t end, OutputBuffer &out, Part &part) {
+            path.ForEach(begin, end, [&](size_t index, bool reversed, int, int next_overlap) {
+                size_t simplitig_length = simplitigs.length(index);
+                // All nucleotides are printed except for those overlapping with the next simplitig.
+                size_t printed = simplitig_length - std::max(next_overlap, 0);
+                size_t masked = simplitig_length - k + 1;
+                char *place = out.reserve(printed, greedy_detail::DECODE_OVERRUN);
+                greedy_detail::DecodeSimplitig(simplitigs, index, reversed, 0, printed, place);
+                greedy_detail::ToLowerCase(place + masked, printed - masked);
+                part.min_stats.Add(true, masked);
+                part.min_stats.Add(false, printed - masked);
+                part.length += printed;
+            }, &simplitigs);
+        };
+        if (batches) {
+            greedy_detail::WriteInBatches<Part>(n, greedy_detail::PathBatchSize(simplitigs), {&of},
+                    [&](size_t begin, size_t end, std::vector<OutputBuffer> &buffers, Part &part) { format(begin, end, buffers[0], part); },
+                    [&](Part &part, std::vector<OutputBuffer> &) { add_part(part); });
+        } else {
+            OutputBuffer out(of);
+            format(0, n, out, total);
+        }
+        WriteSuperstringLog(total.length, "min-one", total.min_stats);
+        return total.length;
     }
 
-    // Output also the mask maximizing the number of ones.
-    auto *kMersDict = wrapper.kh_init_set();
-    fill_kmers(kMersDict, wrapper, kmerType, simplitigs, k);
-    OutputBuffer out(of), mask_out(*maskf);
+    // Output also the mask maximizing the number of ones, for which the set of the represented k-mers is needed.
+    const KMerSet<kmer_t> kmers = KMerSetFromSequences<kmer_t>(simplitigs, k, complements);
+    auto is_represented = [&](const kmer_t &kmer) {
+        if (!complements) return kmers.Contains(kmer);
+        const kmer_t reverse_complement = ReverseComplement(kmer, k);
+        return kmers.Contains(reverse_complement < kmer ? reverse_complement : kmer);
+    };
     const kmer_t kmer_mask = (kmer_t(1) << (2 * k)) - kmer_t(1);
-    std::string current;
-    // The last k-mer of the previous simplitig.
-    kmer_t last = 0;
-    ForEachSimplitigOnPath(joins, complements, [&](size_t index, bool reversed, int previous_overlap, int next_overlap) {
-        size_t simplitig_length = simplitigs.length(index);
-        current.resize(simplitig_length + greedy_detail::DECODE_OVERRUN);
-        greedy_detail::DecodeSimplitig(simplitigs, index, reversed, 0, simplitig_length, &current[0]);
-        if (previous_overlap >= 0) {
-            // The mask of the k-mers starting in the previous simplitig and ending in this one.
-            for (int j = 0; j < k - previous_overlap - 1; ++j) {
-                last = ((last << 2) | kmer_t(nucleotideToInt[(uint8_t)current[previous_overlap + j]])) & kmer_mask;
-                bool present = containsKMer(kMersDict, wrapper, last, k, complements);
-                mask_out.put(Masked(NucleotideAtIndex(last, k, 0), present));
-                max_stats.Add(present);
+    auto format = [&](size_t begin, size_t end, OutputBuffer &out, OutputBuffer &mask_out, Part &part) {
+        std::string current;
+        // The last k-mer of the previous simplitig.
+        kmer_t last = 0;
+        if (begin > 0 && begin < end) {
+            path.At(begin - 1, [&](size_t index, bool reversed) {
+                size_t simplitig_length = simplitigs.length(index);
+                current.resize(k + greedy_detail::DECODE_OVERRUN);
+                greedy_detail::DecodeSimplitig(simplitigs, index, reversed, simplitig_length - k, simplitig_length, &current[0]);
+                for (int i = 0; i < k; ++i) last = (last << 2) | kmer_t(nucleotideToInt[(uint8_t)current[i]]);
+            });
+        }
+        path.ForEach(begin, end, [&](size_t index, bool reversed, int previous_overlap, int next_overlap) {
+            size_t simplitig_length = simplitigs.length(index);
+            current.resize(simplitig_length + greedy_detail::DECODE_OVERRUN);
+            greedy_detail::DecodeSimplitig(simplitigs, index, reversed, 0, simplitig_length, &current[0]);
+            if (previous_overlap >= 0) {
+                // The mask of the k-mers starting in the previous simplitig and ending in this one.
+                for (int j = 0; j < k - previous_overlap - 1; ++j) {
+                    last = ((last << 2) | kmer_t(nucleotideToInt[(uint8_t)current[previous_overlap + j]])) & kmer_mask;
+                    bool present = is_represented(last);
+                    mask_out.put(Masked(NucleotideAtIndex(last, k, 0), present));
+                    part.max_stats.Add(present);
+                }
             }
-        }
-        size_t printed = simplitig_length - std::max(next_overlap, 0);
-        size_t masked = simplitig_length - k + 1;
-        min_stats.Add(true, masked);
-        min_stats.Add(false, printed - masked);
-        max_stats.Add(true, masked);
-        std::memcpy(mask_out.reserve(masked), current.data(), masked);
-        last = 0;
-        for (size_t i = masked - 1; i < simplitig_length; ++i) {
-            last = (last << 2) | kmer_t(nucleotideToInt[(uint8_t)current[i]]);
-        }
-        greedy_detail::ToLowerCase(&current[masked], simplitig_length - masked);
-        std::memcpy(out.reserve(printed), current.data(), printed);
-        // The trailing k-1 characters.
-        if (next_overlap < 0) std::memcpy(mask_out.reserve(k - 1), current.data() + masked, k - 1);
-        length += printed;
-    }, &simplitigs);
-    out.flush();
-    mask_out.flush();
+            size_t printed = simplitig_length - std::max(next_overlap, 0);
+            size_t masked = simplitig_length - k + 1;
+            part.min_stats.Add(true, masked);
+            part.min_stats.Add(false, printed - masked);
+            part.max_stats.Add(true, masked);
+            std::memcpy(mask_out.reserve(masked), current.data(), masked);
+            last = 0;
+            for (size_t i = masked - 1; i < simplitig_length; ++i) {
+                last = (last << 2) | kmer_t(nucleotideToInt[(uint8_t)current[i]]);
+            }
+            greedy_detail::ToLowerCase(&current[masked], simplitig_length - masked);
+            std::memcpy(out.reserve(printed), current.data(), printed);
+            // The trailing k-1 characters.
+            if (next_overlap < 0) std::memcpy(mask_out.reserve(k - 1), current.data() + masked, k - 1);
+            part.length += printed;
+        }, &simplitigs);
+    };
+    if (batches) {
+        greedy_detail::WriteInBatches<Part>(n, greedy_detail::PathBatchSize(simplitigs), {&of, maskf},
+                [&](size_t begin, size_t end, std::vector<OutputBuffer> &buffers, Part &part) { format(begin, end, buffers[0], buffers[1], part); },
+                [&](Part &part, std::vector<OutputBuffer> &) { add_part(part); });
+    } else {
+        OutputBuffer out(of), mask_out(*maskf);
+        format(0, n, out, mask_out, total);
+    }
     (*maskf) << std::endl;
-    wrapper.kh_destroy_set(kMersDict);
-    WriteSuperstringLog(length, "min-one", min_stats);
-    WriteSuperstringLog(length, "max-one", max_stats);
-    return length;
+    WriteSuperstringLog(total.length, "min-one", total.min_stats);
+    WriteSuperstringLog(total.length, "max-one", total.max_stats);
+    return total.length;
 }
 
 /// Get the approximated shortest superstring of the k-mers of the given simplitigs using the global greedy algorithm.

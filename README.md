@@ -9,7 +9,9 @@
 * [Getting started](#getting-started)
   * [Installation](#installation)
   * [Compression for k-mer set storage](#compression-for-k-mer-set-storage)
+  * [BMS archives of unitigs](#bms-archives-of-unitigs)
   * [k-mer set indexing](#k-mer-set-indexing)
+  * [Multithreading](#multithreading)
   * [Time and memory](#time-and-memory)
 * [Detailed instructions](#detailed-instructions)
 * [How it works](#how-it-works)
@@ -115,11 +117,31 @@ kmercamel compute -k 31 -o /dev/null -M mas-opt.msfa yourfile.fa   # Compute MS 
 fmsi index -p ms-opt.msfa                                          # Create a k-mer index
 ```
 
+### Multithreading
+
+The subcommands `compute` (with the default BIGREEDY algorithm), `lowerbound`, and `bms` use the number of threads given by `-t` (one by default), and `maskopt` (for max-one and min-one masks) the number given by `-T`:
+```
+kmercamel compute -k 31 -t 8 -o ms.msfa yourfile.fa                  # Compute MS using 8 threads
+kmercamel bms -k 31 -t 8 unitigs.fa                                  # BMS archive using 8 threads
+kmercamel maskopt -t max-one -T 8 -o ms-opt.msfa -k 31 ms.msfa       # Mask optimization using 8 threads (-t is the mask type here)
+```
+All steps run in parallel: reading the input, collecting the $k$-mers, computing simplitigs, merging them greedily, and writing the output.
+
+- With more than one thread, the threads choose among equally long overlaps in the order in which they get to them, so **the superstring may differ between runs** (in the order and orientation of its parts and slightly in its length). It is always a result of the BIGREEDY algorithm for some tie-breaking and it represents exactly the same $k$-mers. With one thread, the output is always the same. The results of `lowerbound` and `maskopt` do not depend on the number of threads.
+- A gzipped input is decompressed by a single thread (about 3 seconds per GB of the decompressed input), which limits the speedup for inputs which are otherwise processed quickly, such as unitigs. Uncompressed inputs are read several times faster, also from the standard input: e.g., `zstd -dc unitigs.fa.zst | kmercamel bms -k 31 -t 8 -o unitigs -`.
+
 ### Time and memory
 
-To compute masked superstrings from scratch usually takes about 0.2-1.0s / 1M k-mers, but depends on the exact dataset; in particular about 30min to compute masked superstrings for the human genome. The memory consumption on human genome is about 36 GB.
-It is much faster to compute masked superstrings (or BMS archives) from unitigs/simplitigs, as the time is then proportional to the number of unitigs/simplitigs and their cumulative length
-instead of the number of $k$-mers. For instance, for 13.8M unitigs of a human microbiome sample with 781M nucleotides in total ($k = 31$), `kmercamel bms` takes about 12 seconds on a desktop computer (including about 3 seconds of decompressing the gzipped input) and uses 0.8 GB of memory.
+The following measurements are from a desktop computer with a 6-core CPU (AMD Ryzen 5 3600, 12 hardware threads) for $k = 31$ and gzipped inputs.
+
+Computing a masked superstring from scratch for the 368M $k$-mers of a human microbiome sample takes about 55 seconds with one thread and 13 seconds with 12 threads, and it needs 3.6 GB of memory.
+In general, the memory is about 10-12 bytes per distinct $k$-mer for $k \le 31$ (the $k$-mers themselves take 8 bytes; for $k \le 63$ and $k \le 127$ they take 16 and 32 bytes, respectively), however many times the $k$-mers occur in the input;
+if the $k$-mers form very many simplitigs, the requirements of merging simplitigs given below may be higher.
+(The human genome has not been measured with the current version; the previous one needed about 30 minutes and 36 GB.)
+
+It is faster to compute masked superstrings (or BMS archives) from unitigs/simplitigs (`-S`), as the time is then proportional to the number of unitigs/simplitigs and their cumulative length
+instead of the number of $k$-mers. For instance, for 13.8M unitigs of the same sample with 781M nucleotides in total, `kmercamel bms` takes about 11 seconds with one thread and 5 seconds with 12 threads
+(including about 3 seconds of decompressing the gzipped input; from an uncompressed file, it takes 2.6 seconds with 12 threads) and uses 0.8 GB of memory.
 For $k \le 33$, the memory consumption in this regime is two bits per nucleotide plus about 40-70 bytes per unitig/simplitig.
 
 ## Detailed instructions
@@ -131,14 +153,16 @@ kmercamel compute -k 31 -o ms.msfa -S simplitigs.fa                  # Faster co
 kmercamel compute -k 31 -o ms.msfa -z 2 yourfile.fa                  # Represent only k-mers appearing at least z=2 times
 kmercamel compute -k 31 -o ms.msfa -u yourfile.fa                    # Treat k-mer and its reverse complement as distinct
 kmercamel compute -k 31 -o ms.msfa -M ms-max-one.msfa yourfile.fa    # Also store MS with maximum ones
+kmercamel compute -k 31 -o ms.msfa -t 8 yourfile.fa                  # Use 8 threads (see Multithreading above)
 ```
 If the input file are simplitigs (or eulertigs), the execution can be significantly speeded up by adding the `-S` flag.
 However, note that if `-S` is used with matchtigs (SPSS with repetitions), it may result it unnecessarily long outputs. The output will still be correct, but the default masks are not guaranteed to be min-one.
 
 Examples of optimizing masks:
 ```
-kmercamel maskopt -t max-one -o ms-opt.msfa -k 31 ms.msfa    # Maximize the number of 1s in the mask
-kmercamel maskopt -t min-one -o ms-opt.msfa -k 31 ms.msfa    # Minimize the number of 1s in the mask
+kmercamel maskopt -t max-one -o ms-opt.msfa -k 31 ms.msfa         # Maximize the number of 1s in the mask
+kmercamel maskopt -t min-one -o ms-opt.msfa -k 31 ms.msfa         # Minimize the number of 1s in the mask
+kmercamel maskopt -t max-one -T 8 -o ms-opt.msfa -k 31 ms.msfa    # The same using 8 threads
 ```
 
 Format conversions:
@@ -154,12 +178,14 @@ Compute lower bound on the minimum possible superstring length of a k-mer set:
 ./kmercamel lowerbound -k 31 yourfile.fa        # Print the lower bound.
 ./kmercamel lowerbound -k 31 -S simplitigs.fa   # Computation of lower bound faster directly from maximal simplitigs.
 ./kmercamel lowerbound -k 31 -z 2 yourfile.fa   # Filter k-mer with fewer occurrences than 2
+./kmercamel lowerbound -k 31 -t 8 yourfile.fa   # Use 8 threads
 ```
 
 Compute the BMS archive from unitigs (see [above](#bms-archives-of-unitigs)):
 ```
 kmercamel bms -k 31 unitigs.fa                # Superstring, mask, and unitig joins
 kmercamel bms -k 31 -A -o out unitigs.fa.gz   # Also abundances; output to out.superstr, out.mask, out.joins, out.abundances
+kmercamel bms -k 31 -t 8 unitigs.fa           # Use 8 threads
 kmercamel bms2unitigs -k 31 -A out            # Decode the unitigs with abundances from the archive to out.unitigs.fa
 ```
 
@@ -200,6 +226,11 @@ You can verify all the algorithms for `1 < k < 128` on a *S. pneumoniae* by runn
 To run it on another dataset, see the [verification script](./verify.py).
 
 You can run the C++ unittests by `make cpptest`.
+
+The computation of masked superstrings from $k$-mers by the BIGREEDY algorithm is tested by `make kmertest`: for several $k$, in both the bidirectional and the unidirectional model, with the frequency filter, and with one and several threads,
+the result is checked by `ms_verify`. This checker (`tests/ms_verify.cpp`, built by `make ms_verify`) shares no code with the algorithm: it verifies that the masked superstring represents exactly the $k$-mers of the input, each once,
+and that it can be produced by the greedy algorithm (which matters especially with more threads, where the result is not unique). Run it as `./ms_verify -k 31 input.fa ms.msfa` (with `-u` and `-z` as for `compute`);
+it keeps the $k$-mers as strings, so it is meant for inputs with up to a few million $k$-mers.
 
 The `bms` and `bms2unitigs` subcommands are tested by `make bmstest`, which runs `python3 tests/bms_test.py`, checks BMS archives of simplitigs for several $k$ by `bms_verify`, and checks that `bms2unitigs` decodes the input simplitigs from them.
 This checker (`tests/bms_verify.cpp`, built by `make bms_verify`) decodes the unitigs from an archive, compares them with the input, and verifies that the superstring
