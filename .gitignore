@@ -10,6 +10,7 @@ kmercameltest-extra-large
 bms_verify
 ms_verify
 src/version.h
+src/version.h.*
 🐫
 bin/
 
