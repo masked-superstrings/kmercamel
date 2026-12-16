@@ -947,7 +947,8 @@ class GreedyJoiner {
         const unsigned probe_shift = (wide || d == 0) ? 0 : 64 - 2 * d;
         const uint64_t probe_span = wide ? 0 : d == 0 ? ~uint64_t(0) : (uint64_t(1) << probe_shift) - 1;
         auto suffix_probe = [d, probe_shift](const SKey &key) -> uint64_t {
-            if constexpr (wide) return Extract64(key, 2 * d - 64);
+            // (The capture is used in both cases so that it is not reported as unused by some compilers.)
+            if constexpr (wide) { (void)probe_shift; return Extract64(key, 2 * d - 64); }
             else return d == 0 ? 0 : key << probe_shift;
         };
 
@@ -1414,10 +1415,11 @@ class GreedyJoiner {
         const unsigned probe_shift = (wide || d == 0) ? 0 : 64 - 2 * d;
         const uint64_t probe_span = wide ? 0 : d == 0 ? ~uint64_t(0) : (uint64_t(1) << probe_shift) - 1;
         auto suffix_probe = [d, probe_shift](const SKey &key) -> uint64_t {
-            if constexpr (wide) return Extract64(key, 2 * d - 64);
+            // (The capture is used in both cases so that it is not reported as unused by some compilers.)
+            if constexpr (wide) { (void)probe_shift; return Extract64(key, 2 * d - 64); }
             else return d == 0 ? 0 : key << probe_shift;
         };
-        auto prefix_probe = [probe_span](uint64_t key) -> uint64_t { return key & ~probe_span; };
+        auto prefix_probe = [probe_span](uint64_t key) -> uint64_t { (void)probe_span; return key & ~probe_span; };
         const GreedyParameters &parameters = GreedyParams();
         size_t wanted_parts = 1;
         if (Threads() > 1 && d > 0) {

@@ -209,7 +209,8 @@ namespace kmer_set_detail {
     /// place or in the working space.
     template <typename kmer_t>
     char *SortRecords(char *records, size_t count, int bits, RawVector<char> &space) {
-        constexpr size_t SIZE = RecordSize<kmer_t>();
+        // (It is static so that the lambdas below may use it without capturing it.)
+        static constexpr size_t SIZE = RecordSize<kmer_t>();
         // Sort a few records by insertion.
         auto sort_few = [](char *group, size_t group_count) {
             char moved[SIZE];
@@ -634,7 +635,9 @@ public:
 /// Collects k-mers added by several threads into a KMerSet, optionally only those added at least a given number of times.
 template <typename kmer_t>
 class KMerCollector {
-    static constexpr size_t SIZE = kmer_set_detail::RecordSize<kmer_t>();
+    /// The size of a record (as kmer_set_detail::RecordSize, which is written out here because some versions of
+    /// GCC refuse a call of a constexpr function template in the initializer of a static member of a class template).
+    static constexpr size_t SIZE = sizeof(kmer_t) + 1;
     static constexpr size_t PARTITIONS = KMerSet<kmer_t>::PARTITIONS;
     /// The number of records of a partition which a thread keeps before passing them on (about 256 bytes).
     static constexpr size_t LOCAL_RECORDS = 256 / SIZE;
@@ -672,6 +675,7 @@ class KMerCollector {
     /// the next call), and store their number to `distinct`.
     char *SortDistinct(SystemBuffer &added, RawVector<uint8_t> &counts, size_t &distinct) {
         using kmer_set_detail::RecordKey;
+        static_assert(SIZE == kmer_set_detail::RecordSize<kmer_t>(), "the size of a record differs from RecordSize");
         static thread_local RawVector<char> space;
         const size_t added_count = added.size() / SIZE;
         char *records = kmer_set_detail::SortRecords<kmer_t>(added.data(), added_count, kmer_set_detail::Mixer<kmer_t>::BITS - KMerSet<kmer_t>::PARTITION_BITS, space);
