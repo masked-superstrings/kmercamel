@@ -336,6 +336,103 @@ namespace {
         }
     }
 
+    /// Sets the parameters of the greedy algorithm so that also small inputs are split into many blocks and parts
+    /// for the threads; restores the original ones at the end.
+    struct SmallGreedyParts {
+        greedy_detail::GreedyParameters saved = greedy_detail::GreedyParams();
+        SmallGreedyParts(size_t block_entries, size_t part_min_entries, size_t build_min_sequences) {
+            greedy_detail::GreedyParameters &parameters = greedy_detail::GreedyParams();
+            parameters.block_entries = block_entries;
+            parameters.part_min_entries = part_min_entries;
+            parameters.build_min_sequences = build_min_sequences;
+            parameters.parts_per_thread = 5;
+        }
+        ~SmallGreedyParts() { greedy_detail::GreedyParams() = saved; }
+    };
+
+    // With several threads, the joins depend on the order in which the threads make them, but they always have to
+    // be a result of the greedy algorithm.
+    TEST(Global, OverlapHamiltonianPathThreads) {
+        std::mt19937_64 random(4096);
+        const std::vector<int> ks = {1, 2, 3, 5, 8, 13, 17, 31, 32, 33, 34, 47, 64, 65, 66, 97, 127};
+        for (int iteration = 0; iteration < 170; ++iteration) {
+            int k = iteration < 2 * (int)ks.size() ? ks[iteration % ks.size()] : 2 + random() % 14;
+            size_t n = iteration % 9 == 0 ? 1 + random() % 4 : 1 + random() % 300;
+            std::vector<std::string> strings = RandomSimplitigs(random, k, n, iteration % 5);
+            PackedSequences simplitigs = simplitigs_from_strings(strings);
+            SmallGreedyParts small(1 + random() % 40, 1 + random() % 30, 1 + random() % 20);
+            ScopedThreads threads(2 + random() % 7);
+            for (int variant = 0; variant < 8; ++variant) {
+                bool complements = variant & 1, lower_bound = variant & 2, wide_ids = variant & 4;
+                SimplitigJoins joins = OverlapHamiltonianPath(simplitigs, k, complements, lower_bound, wide_ids);
+                ASSERT_EQ("", VerifyJoins(strings, k, complements, lower_bound, joins))
+                        << "k=" << k << " n=" << strings.size() << " iteration=" << iteration << " variant=" << variant
+                        << " threads=" << Threads();
+            }
+        }
+    }
+
+    // Larger inputs with many joins made by the threads at the same time.
+    TEST(Global, OverlapHamiltonianPathThreadsLarge) {
+        std::mt19937_64 random(11);
+        for (int round = 0; round < 12; ++round) {
+            const int k = std::vector<int>{9, 21, 40, 4, 12, 31}[round % 6];
+            // Parts of genomes (many joins with the largest overlap), k-mers, or low-complexity sequences.
+            const int kind = std::vector<int>{1, 4, 2, 1}[round % 4];
+            std::vector<std::string> strings = RandomSimplitigs(random, k, 30000, kind);
+            PackedSequences simplitigs = simplitigs_from_strings(strings);
+            SmallGreedyParts small(round % 3 == 0 ? 64 : 1 << 10, 256, 512);
+            ScopedThreads threads(8);
+            for (bool complements : {true, false}) {
+                SimplitigJoins joins = OverlapHamiltonianPath(simplitigs, k, complements);
+                ASSERT_EQ("", VerifyJoins(strings, k, complements, false, joins))
+                        << "k=" << k << " round=" << round << " complements=" << complements;
+            }
+            SimplitigJoins cycle_cover = OverlapHamiltonianPath(simplitigs, k, true, true);
+            ASSERT_EQ("", VerifyJoins(strings, k, true, true, cycle_cover)) << "k=" << k << " round=" << round;
+        }
+    }
+
+    // For the same joins, the masked superstring (also with the mask maximizing ones) written in batches by several
+    // threads is the same as the one written by a single thread, and so is the order of the simplitigs on the path.
+    TEST(Global, SuperstringFromPathThreads) {
+        std::mt19937_64 random(77);
+        for (int k : {9, 21}) {
+            if (k > TEST_MAX_K) continue;
+            std::vector<std::string> strings = RandomSimplitigs(random, k, 40000, 1);
+            PackedSequences simplitigs = simplitigs_from_strings(strings);
+            for (bool complements : {true, false}) {
+                SimplitigJoins joins = OverlapHamiltonianPath(simplitigs, k, complements);
+                std::string want, want_max_one;
+                std::vector<size_t> want_order;
+                size_t want_length = 0;
+                for (int threads : {1, 2, 3, 8}) {
+                    ScopedThreads scoped(threads);
+                    std::stringstream of, of_with_mask, maskf;
+                    size_t length = SuperstringFromPath(wrapper, kmer_t(0), joins, simplitigs, of, nullptr, k, complements);
+                    SuperstringFromPath(wrapper, kmer_t(0), joins, simplitigs, of_with_mask, &maskf, k, complements);
+                    std::vector<size_t> order;
+                    ForEachSimplitigOnPath(joins, complements, [&](size_t index, bool reversed, int, int) {
+                        order.push_back(2 * index + reversed);
+                    });
+                    if (threads == 1) {
+                        want = of.str();
+                        want_max_one = maskf.str();
+                        want_order = order;
+                        want_length = length;
+                        ASSERT_EQ(want.size(), length);
+                        ASSERT_EQ(strings.size(), order.size());
+                    }
+                    ASSERT_EQ(want_length, length);
+                    ASSERT_TRUE(want == of.str()) << "k=" << k << " threads=" << threads;
+                    ASSERT_TRUE(want == of_with_mask.str()) << "k=" << k << " threads=" << threads;
+                    ASSERT_TRUE(want_max_one == maskf.str()) << "k=" << k << " threads=" << threads;
+                    ASSERT_TRUE(want_order == order) << "k=" << k << " threads=" << threads;
+                }
+            }
+        }
+    }
+
     TEST(Global, RadixSort) {
         std::mt19937_64 random(3);
         typedef greedy_detail::Entry<uint64_t, uint32_t> NarrowEntry;

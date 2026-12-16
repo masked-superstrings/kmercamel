@@ -174,14 +174,33 @@ struct MaskStatistics {
     size_t ones = 0;
     size_t runs = 0;
     bool previous_one = false;
+    /// Whether there is any symbol and whether the first one is a one.
+    bool any = false, first_one = false;
 
     void Add(bool one, size_t count = 1) {
         if (count == 0) return;
+        if (!any) {
+            any = true;
+            first_one = one;
+        }
         if (one) {
             ones += count;
             if (!previous_one) ++runs;
         }
         previous_one = one;
+    }
+
+    /// Add the statistics of the mask which follows this one.
+    void Append(const MaskStatistics &next) {
+        if (!next.any) return;
+        if (!any) {
+            *this = next;
+            return;
+        }
+        ones += next.ones;
+        // A run of ones may continue from this mask to the next one.
+        runs += next.runs - (previous_one && next.first_one ? 1 : 0);
+        previous_one = next.previous_one;
     }
 };
 

@@ -8,6 +8,7 @@
 #include "parser.h"
 #include "kmers.h"
 #include "khash_utils.h"
+#include "output_buffer.h"
 
 template <typename kmer_t, typename kh_wrapper_t>
 void Streaming(kh_wrapper_t wrapper, kmer_t kmer_type, std::string &path, std::ostream &of, int k, bool complements) {
@@ -19,6 +20,8 @@ void Streaming(kh_wrapper_t wrapper, kmer_t kmer_type, std::string &path, std::o
     kmer_t mask = (kmer_t(1)) << (2 * k - 1);
     mask |= mask - 1;
 
+    // (The output is written in blocks.)
+    OutputBuffer out(of);
 
     while (kseq_read(seq) >= 0) {
         kmer_t kMer = 0;
@@ -37,13 +40,14 @@ void Streaming(kh_wrapper_t wrapper, kmer_t kmer_type, std::string &path, std::o
             if (i >= firstIndex && !containsKMer(kMers, wrapper, kMer, k, complements)) {
                 int ret;
                 wrapper.kh_put_to_set(kMers, kMer, &ret);
-                of << Masked(seq->seq.s[i - k + 1], true);
+                out.put(Masked(seq->seq.s[i - k + 1], true));
                 lastOne = i;
             } else if ((int64_t (i)) <= lastOne + k - 1) {
-                of << Masked(seq->seq.s[i - k + 1], false);
+                out.put(Masked(seq->seq.s[i - k + 1], false));
             }
         }
     }
+    out.flush();
 
     kseq_destroy(seq);
     gzclose(fp);
@@ -59,6 +63,8 @@ void StreamingFiltered(kh_wrapper_t wrapper, kmer_t kmer_type, std::string &path
     kmer_t mask = (kmer_t(1)) << (2 * k - 1);
     mask |= mask - 1;
 
+    // (The output is written in blocks.)
+    OutputBuffer out(of);
 
     while (kseq_read(seq) >= 0) {
         kmer_t kMer = 0;
@@ -93,13 +99,14 @@ void StreamingFiltered(kh_wrapper_t wrapper, kmer_t kmer_type, std::string &path
             }
 
             if (count + 1 == min_frequency) {
-                of << Masked(seq->seq.s[i - k + 1], true);
+                out.put(Masked(seq->seq.s[i - k + 1], true));
                 lastOne = i;
             } else if ((int64_t (i)) <= lastOne + k - 1) {
-                of << Masked(seq->seq.s[i - k + 1], false);
+                out.put(Masked(seq->seq.s[i - k + 1], false));
             }
         }
     }
+    out.flush();
 
     wrapper.kh_destroy_freq_map(kMers);
     kseq_destroy(seq);

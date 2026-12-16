@@ -17,11 +17,14 @@
 /// Bring the memory at the given address to the cache.
 #if defined(__GNUC__) || defined(__clang__)
 #define KMERCAMEL_PREFETCH(address) __builtin_prefetch(address)
+/// Bring the memory at the given address to the cache for writing to it.
+#define KMERCAMEL_PREFETCH_WRITE(address) __builtin_prefetch(address, 1)
 /// Functions which only prefetch have to be inlined: otherwise, the compiler may regard them as having no effect
 /// and remove their calls.
 #define KMERCAMEL_ALWAYS_INLINE inline __attribute__((always_inline))
 #else
 #define KMERCAMEL_PREFETCH(address) ((void)0)
+#define KMERCAMEL_PREFETCH_WRITE(address) ((void)0)
 #define KMERCAMEL_ALWAYS_INLINE inline
 #endif
 
@@ -287,6 +290,38 @@ public:
         return true;
     }
     bool append(const std::string &sequence) { return append(sequence.data(), sequence.size()); }
+
+    /// Append all sequences of the other collection.
+    void append(const PackedSequences &other) {
+        const size_t count = other.size();
+        if (count == 0) return;
+        reserve_nucleotides(other.total_);
+        const uint64_t before = total_;
+        if (other.total_) {
+            const size_t index = total_ >> 5, source_words = (other.total_ + 31) >> 5;
+            const unsigned fill = total_ & 31;
+            uint64_t *words = words_.data() + index;
+            const uint64_t *source = other.words_.data();
+            if (fill == 0) {
+                std::memcpy(words, source, source_words * sizeof(uint64_t));
+            } else {
+                // The current word contains `fill` nucleotides in its top bits and zeros below them.
+                uint64_t pending = words[0];
+                for (size_t i = 0; i < source_words; ++i) {
+                    words[i] = pending | (source[i] >> (2 * fill));
+                    pending = source[i] << (64 - 2 * fill);
+                }
+                words[source_words] = pending;
+            }
+            total_ += other.total_;
+            // The rest of the last word and the word behind it have to be zero.
+            const size_t last = total_ >> 5;
+            if ((total_ & 31) == 0) words_[last] = 0;
+            words_[last + 1] = 0;
+        }
+        offsets_.reserve(offsets_.size() + count);
+        for (size_t i = 1; i <= count; ++i) offsets_.push_back(before + other.offsets_[i]);
+    }
 
     /// Append a sequence given as an array of nucleotides encoded as 0 to 3.
     void append_codes(const uint8_t *codes, size_t length) {

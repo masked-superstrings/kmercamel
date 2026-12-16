@@ -102,20 +102,45 @@ inline int64_t ParseUnitigAbundance(const std::string &comment) {
 /// The input is not checked to actually consist of unitigs; only that each sequence is over ACGT and has length at least k.
 inline PackedSequences ReadUnitigs(std::string &path, int k, RawVector<int64_t> *abundances) {
     PackedSequences unitigs;
-    gzFile fp = OpenFile(path);
-    try {
-        FastaReader reader(fp);
+    // Append the unitigs (and abundances) of the records of the reader.
+    auto read_records = [k](FastaReader &reader, PackedSequences &result, RawVector<int64_t> *result_abundances) {
         FastaReader::Record record;
         while (reader.next(record)) {
             if (record.length < (size_t)k) {
                 throw std::invalid_argument("sequence '" + std::string(record.name, record.name_length) + "' is shorter than k");
             }
-            if (!unitigs.append(record.sequence, record.length)) {
+            if (!result.append(record.sequence, record.length)) {
                 throw std::invalid_argument("sequence '" + std::string(record.name, record.name_length) + "' contains a non-ACGT character");
             }
-            if (abundances != nullptr) {
-                abundances->push_back(ParseUnitigAbundance(record.comment, record.comment_length));
+            if (result_abundances != nullptr) {
+                result_abundances->push_back(ParseUnitigAbundance(record.comment, record.comment_length));
             }
+        }
+    };
+    gzFile fp = OpenFile(path);
+    try {
+        if (Threads() > 1) {
+            // One thread at a time reads (and decompresses) the file and the others parse the records.
+            struct Chunk {
+                PackedSequences unitigs;
+                RawVector<int64_t> abundances;
+            };
+            ReadFastaInChunks<Chunk>(fp,
+                    [&](FastaReader &reader, Chunk &chunk) {
+                        read_records(reader, chunk.unitigs, abundances != nullptr ? &chunk.abundances : nullptr);
+                    },
+                    [&](Chunk &chunk) {
+                        unitigs.append(chunk.unitigs);
+                        if (abundances == nullptr) return;
+                        const size_t before = abundances->size();
+                        abundances->resize(before + chunk.abundances.size());
+                        if (!chunk.abundances.empty()) {
+                            std::memcpy(abundances->data() + before, chunk.abundances.data(), chunk.abundances.size() * sizeof(int64_t));
+                        }
+                    });
+        } else {
+            FastaReader reader(fp);
+            read_records(reader, unitigs, abundances);
         }
     } catch (...) {
         gzclose(fp);
@@ -135,38 +160,62 @@ inline size_t BMSFromPath(const SimplitigJoins &joins, const PackedSequences &un
                           std::ostream &superstringf, std::ostream &maskf, std::ostream &joinsf,
                           const RawVector<int64_t> *abundances, std::ostream *abundancesf) {
     using greedy_detail::OutputBuffer;
-    OutputBuffer superstring_out(superstringf), mask_out(maskf), joins_out(joinsf);
-    std::optional<OutputBuffer> abundances_out;
-    if (abundancesf != nullptr) abundances_out.emplace(*abundancesf);
-    size_t length = 0;
-    MaskStatistics mask_stats;
-    ForEachSimplitigOnPath(joins, complements, [&](size_t index, bool reversed, int previous_overlap, int next_overlap) {
-        size_t unitig_length = unitigs.length(index);
-        size_t kmer_count = unitig_length - k + 1;
-        // All nucleotides are printed except for those overlapping with the next unitig.
-        size_t printed = unitig_length - std::max(next_overlap, 0);
-        greedy_detail::DecodeSimplitig(unitigs, index, reversed, 0, printed,
-                                       superstring_out.reserve(printed, greedy_detail::DECODE_OVERRUN));
-        mask_out.fill('1', kmer_count);
-        mask_out.fill('0', printed - kmer_count);
-        mask_stats.Add(true, kmer_count);
-        mask_stats.Add(false, printed - kmer_count);
-        joins_out.put(previous_overlap == k - 1 ? '1' : '0');
-        joins_out.fill('0', printed - 1);
-        if (abundancesf != nullptr) {
-            char number[24];
-            size_t digits = bms_detail::FormatInteger((*abundances)[index], number);
-            number[digits++] = '\n';
-            std::memcpy(abundances_out->reserve(digits), number, digits);
-        }
-        length += printed;
-    }, &unitigs);
-    superstring_out.put('\n');
-    mask_out.put('\n');
-    joins_out.put('\n');
-    WriteLog("Finished 3. part: BMS (l=" + std::to_string(length) + ", ones=" + std::to_string(mask_stats.ones) +
-             ", runs=" + std::to_string(mask_stats.runs) + ").");
-    return length;
+    /// The results for a part of the path.
+    struct Part {
+        size_t length = 0;
+        MaskStatistics mask_stats;
+    };
+    const SimplitigPath path(joins, complements);
+    // Write the components for the unitigs at the given positions of the path.
+    auto format = [&](size_t begin, size_t end, OutputBuffer &superstring_out, OutputBuffer &mask_out, OutputBuffer &joins_out,
+                      OutputBuffer *abundances_out, Part &part) {
+        path.ForEach(begin, end, [&](size_t index, bool reversed, int previous_overlap, int next_overlap) {
+            size_t unitig_length = unitigs.length(index);
+            size_t kmer_count = unitig_length - k + 1;
+            // All nucleotides are printed except for those overlapping with the next unitig.
+            size_t printed = unitig_length - std::max(next_overlap, 0);
+            greedy_detail::DecodeSimplitig(unitigs, index, reversed, 0, printed,
+                                           superstring_out.reserve(printed, greedy_detail::DECODE_OVERRUN));
+            mask_out.fill('1', kmer_count);
+            mask_out.fill('0', printed - kmer_count);
+            part.mask_stats.Add(true, kmer_count);
+            part.mask_stats.Add(false, printed - kmer_count);
+            joins_out.put(previous_overlap == k - 1 ? '1' : '0');
+            joins_out.fill('0', printed - 1);
+            if (abundances_out != nullptr) {
+                char number[24];
+                size_t digits = bms_detail::FormatInteger((*abundances)[index], number);
+                number[digits++] = '\n';
+                std::memcpy(abundances_out->reserve(digits), number, digits);
+            }
+            part.length += printed;
+        }, &unitigs);
+    };
+    Part total;
+    if (greedy_detail::WritePathInBatches(unitigs)) {
+        // The threads prepare the output for consecutive parts of the path, which is then written in order.
+        std::vector<std::ostream *> streams{&superstringf, &maskf, &joinsf};
+        if (abundancesf != nullptr) streams.push_back(abundancesf);
+        greedy_detail::WriteInBatches<Part>(path.size(), greedy_detail::PathBatchSize(unitigs), streams,
+                [&](size_t begin, size_t end, std::vector<OutputBuffer> &buffers, Part &part) {
+                    format(begin, end, buffers[0], buffers[1], buffers[2], abundancesf != nullptr ? &buffers[3] : nullptr, part);
+                },
+                [&](Part &part, std::vector<OutputBuffer> &) {
+                    total.length += part.length;
+                    total.mask_stats.Append(part.mask_stats);
+                });
+    } else {
+        OutputBuffer superstring_out(superstringf), mask_out(maskf), joins_out(joinsf);
+        std::optional<OutputBuffer> abundances_out;
+        if (abundancesf != nullptr) abundances_out.emplace(*abundancesf);
+        format(0, path.size(), superstring_out, mask_out, joins_out, abundancesf != nullptr ? &*abundances_out : nullptr, total);
+    }
+    superstringf.put('\n');
+    maskf.put('\n');
+    joinsf.put('\n');
+    WriteLog("Finished 3. part: BMS (l=" + std::to_string(total.length) + ", ones=" + std::to_string(total.mask_stats.ones) +
+             ", runs=" + std::to_string(total.mask_stats.runs) + ").");
+    return total.length;
 }
 
 /// Compute the BMS archive components from the given unitigs using the global greedy algorithm (BiGreedy).

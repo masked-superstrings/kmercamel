@@ -1,3 +1,4 @@
+#include "threads_unittest.h"
 #include "kmers_unittest.h"
 #include "parser_unittest.h"
 #include "sequences_unittest.h"
@@ -14,6 +15,7 @@
 #include "conversions_unittest.h"
 #include "simplitigs_unittest.h"
 #include "bms_unittest.h"
+#include "kmer_set_unittest.h"
 
 #include "gtest/gtest.h"
 

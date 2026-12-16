@@ -95,6 +95,11 @@ int usage_subcommand(std::string subcommand) {
     if (subcommand == "compute" || subcommand == "lowerbound")
     std::cerr << "  -z INT   - minimum frequency to represent a k-mer; default 1" << std::endl;
 
+    if (subcommand == "compute" || subcommand == "lowerbound" || subcommand == "bms")
+    std::cerr << "  -t INT   - number of threads; default 1" << std::endl;
+    if (subcommand == "maskopt")
+    std::cerr << "  -T INT   - number of threads (for max-one and min-one); default 1" << std::endl;
+
     if (subcommand == "mssep2ms") {
     std::cerr << "  -m FILE  - input file with mask" << std::endl;
     std::cerr << "  -s FILE  - input file with superstring" << std::endl;
@@ -109,6 +114,17 @@ int usage_subcommand(std::string subcommand) {
 }
 
 constexpr int MAX_K = 127;
+constexpr int MAX_THREADS = 1024;
+
+/// Set the number of threads given by the option; return false (after printing a message) if it is invalid.
+static bool set_threads(int threads, const char *option = "-t") {
+    if (threads < 1 || threads > MAX_THREADS) {
+        std::cerr << "The number of threads '" << option << "' must be between 1 and " << MAX_THREADS << "." << std::endl;
+        return false;
+    }
+    SetThreads(threads);
+    return true;
+}
 
 // For backward compatibility
 static std::string normalize_compute_algorithm(const std::string &algorithm) {
@@ -158,8 +174,43 @@ int kmercamel(kh_wrapper_t wrapper, kmer_t kmer_type, std::string path, int k, i
         else StreamingFiltered(wrapper, kmer_type, path, *of,  k , complements, min_frequency);
         WriteLog("Finished masked superstring computation.");
     }
+    /* The global greedy starts from simplitigs, which are either given or computed from the sorted set of k-mers. */
+    else if (algorithm == "greedy") {
+        PackedSequences simplitigs;
+        const std::string subcommand = lower_bound ? "lowerbound" : "compute";
+        if (!assume_simplitigs) {
+            gzFile file = OpenFile(path);
+            KMerSet<kmer_t> kMers;
+            try {
+                kMers = KMerSetFromFasta<kmer_t>(file, k, complements, min_frequency);
+            } catch (...) {
+                gzclose(file);
+                throw;
+            }
+            gzclose(file);
+            if (kMers.empty()) {
+                std::cerr << "Path '" << path << "' contains no k-mers. Make sure that your file is a FASTA or gzipped FASTA." << std::endl;
+                return usage_subcommand(subcommand);
+            }
+            WriteLog("Finished collecting k-mers: " + std::to_string(kMers.size()) + " " + std::to_string(k) + "-mers.");
+            simplitigs = SimplitigsFromKMerSet(std::move(kMers), complements);
+        } else {
+            simplitigs = simplitigs_from_fasta(path, k);
+            if (simplitigs.empty()) {
+                std::cerr << "Path '" << path << "' contains no k-mers. Make sure that your file is a FASTA or gzipped FASTA." << std::endl;
+                return usage_subcommand(subcommand);
+            }
+        }
+        if (!lower_bound) WriteName(path, algorithm, k, false, !complements, *of);
+        if (maskf != nullptr) WriteName(path, algorithm, k, true, !complements, *maskf);
+        WriteLog("Finished 1. part: simplitigs (" + std::to_string(simplitigs.size()) +
+                 " simplitigs, l=" + std::to_string(simplitigs.total_length()) + ").");
+        // The greedy algorithm on simplitigs is efficient even if most of them are isolated k-mers.
+        if (lower_bound) std::cout << LowerBoundLength(simplitigs, k, complements);
+        else Global(wrapper, kmer_type, simplitigs, *of, maskf, k, complements);
+    }
     /* Handle hash table based algorithms separately so that they consume less memory. */
-    else if (algorithm == "greedy" || algorithm == "local-greedy") {
+    else if (algorithm == "local-greedy") {
 
         auto *kMers = wrapper.kh_init_set();
         if (!assume_simplitigs) {
@@ -177,31 +228,9 @@ int kmercamel(kh_wrapper_t wrapper, kmer_t kmer_type, std::string path, int k, i
         }
         
         d_max = std::min(k - 1, d_max);
-        if (!lower_bound) WriteName(path, algorithm, k, false, !complements, *of);
-        if (maskf != nullptr) WriteName(path, algorithm, k, true, !complements, *maskf);
-        if (algorithm == "greedy") {
-            PackedSequences simplitigs;
-            if (!assume_simplitigs) {
-                simplitigs = get_simplitigs(kMers, wrapper, kmer_type, k, complements);
-                wrapper.kh_destroy_set(kMers);
-            } else {
-                wrapper.kh_destroy_set(kMers);
-                simplitigs = simplitigs_from_fasta(path, k);
-                if (simplitigs.empty()) {
-                    std::cerr << "Path '" << path << "' contains no k-mers. Make sure that your file is a FASTA or gzipped FASTA." << std::endl;
-                    return usage_subcommand(lower_bound ? "lowerbound" : "compute");
-                }
-            }
-            WriteLog("Finished 1. part: simplitigs (" + std::to_string(simplitigs.size()) +
-                     " simplitigs, l=" + std::to_string(simplitigs.total_length()) + ").");
-            // The greedy algorithm on simplitigs is efficient even if most of them are isolated k-mers,
-            // so there is no need to compute directly from k-mers (GlobalSparse) in such a case.
-            if (lower_bound) std::cout << LowerBoundLength(simplitigs, k, complements);
-            else Global(wrapper, kmer_type, simplitigs, *of, maskf, k, complements);
-        } else {
-            Local(kMers, wrapper, kmer_type, *of, k, d_max, complements);
-            WriteLog("Finished masked superstring computation.");
-        }
+        WriteName(path, algorithm, k, false, !complements, *of);
+        Local(kMers, wrapper, kmer_type, *of, k, d_max, complements);
+        WriteLog("Finished masked superstring computation.");
     } else {
         auto data = ReadFasta(path);
         if (data.empty()) {
@@ -246,10 +275,14 @@ int camel_compute(int argc, char **argv) {
     bool d_set = false;
     bool assume_simplitigs = false;
     int opt;
+    int threads = 1;
     uint16_t min_frequency = 1;
     try {
-        while ((opt = getopt(argc, argv, "k:d:a:o:huxM:Sz:"))  != -1) {
+        while ((opt = getopt(argc, argv, "k:d:a:o:huxM:Sz:t:"))  != -1) {
             switch(opt) {
+                case 't':
+                    threads = std::stoi(optarg);
+                    break;
                 case 'o':
                     output.open(optarg);
                     of = &output;
@@ -322,6 +355,8 @@ int camel_compute(int argc, char **argv) {
     } else if (min_frequency != 1 && assume_simplitigs) {
         std::cerr << "Inputting simplitigs is not compatible with frequency filterring." << std::endl;
         return usage_subcommand(subcommand); 
+    } else if (!set_threads(threads)) {
+        return usage_subcommand(subcommand);
     }
     if (k < 32) {
         return kmercamel(kmer_dict64_t(), kmer64_t(0), path, k, d_max, of, maskf, complements, false, algorithm, false, assume_simplitigs, min_frequency);
@@ -358,9 +393,13 @@ int camel_bms(int argc, char **argv) {
     bool output_abundances = false;
     std::string prefix;
     int opt;
+    int threads = 1;
     try {
-        while ((opt = getopt(argc, argv, "k:o:uAh"))  != -1) {
+        while ((opt = getopt(argc, argv, "k:o:uAht:"))  != -1) {
             switch(opt) {
+                case 't':
+                    threads = std::stoi(optarg);
+                    break;
                 case 'k':
                     k = std::stoi(optarg);
                     break;
@@ -395,6 +434,8 @@ int camel_bms(int argc, char **argv) {
         return usage_subcommand(subcommand);
     } else if (k > MAX_K) {
         std::cerr << "k > " << MAX_K << " not supported." << std::endl;
+        return usage_subcommand(subcommand);
+    } else if (!set_threads(threads)) {
         return usage_subcommand(subcommand);
     }
     if (prefix.empty()) prefix = BMSPrefix(path);
@@ -540,9 +581,13 @@ int camel_optimize(int argc, char **argv) {
     std::string algorithm = "max-one";
     bool complements = true;
     int opt;
+    int threads = 1;
     try {
-        while ((opt = getopt(argc, argv, "k:t:o:hu"))  != -1) {
+        while ((opt = getopt(argc, argv, "k:t:o:huT:"))  != -1) {
             switch(opt) {
+                case 'T':
+                    threads = std::stoi(optarg);
+                    break;
                 case 'o':
                     output.open(optarg);
                     of = &output;
@@ -577,6 +622,8 @@ int camel_optimize(int argc, char **argv) {
     } else if (k < 0) {
         std::cerr << "k must be positive." << std::endl;
         return usage_subcommand(subcommand);
+    } else if (!set_threads(threads, "-T")) {
+        return usage_subcommand(subcommand);
     }
     if (k < 32) {
         return kmercamel(kmer_dict64_t(), kmer64_t(0), path, k, 0, of, nullptr, complements, true, algorithm, false, false, 1);
@@ -600,9 +647,13 @@ int camel_lowerbound(int argc, char **argv) {
     bool assume_simplitigs = false;
     uint16_t min_frequency = 1;
     int opt;
+    int threads = 1;
     try {
-        while ((opt = getopt(argc, argv, "k:huxSz:"))  != -1) {
+        while ((opt = getopt(argc, argv, "k:huxSz:t:"))  != -1) {
             switch(opt) {
+                case 't':
+                    threads = std::stoi(optarg);
+                    break;
                 case  'k':
                     k = std::stoi(optarg);
                     break;
@@ -643,6 +694,8 @@ int camel_lowerbound(int argc, char **argv) {
         return usage_subcommand(subcommand);
     } else if (min_frequency != 1 && assume_simplitigs) {
         std::cerr << "Inputting simplitigs is not compatible with frequency filterring." << std::endl;
+        return usage_subcommand(subcommand);
+    } else if (!set_threads(threads)) {
         return usage_subcommand(subcommand);
     }
     if (k < 32) {

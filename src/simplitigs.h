@@ -69,20 +69,29 @@ std::vector<kmer_t> simplitigs_to_kmer_vec(kmer_t kmer_type, const PackedSequenc
 /// The input is not checked to actually consist of simplitigs.
 inline PackedSequences simplitigs_from_fasta(std::string &path, int k) {
     PackedSequences simplitigs;
-    gzFile fp = OpenFile(path);
-    try {
-        FastaReader reader(fp);
+    // Append the simplitigs of the records of the reader.
+    auto read_records = [k](FastaReader &reader, PackedSequences &result) {
         FastaReader::Record record;
         while (reader.next(record)) {
             if (record.length < (size_t)k) continue;
-            if (simplitigs.append(record.sequence, record.length)) continue;
+            if (result.append(record.sequence, record.length)) continue;
             // There is a character other than ACGT.
             size_t begin = 0;
             for (size_t i = 0; i <= record.length; ++i) {
                 if (i < record.length && nucleotideToInt[(uint8_t)record.sequence[i]] < 4) continue;
-                if (i - begin >= (size_t)k) simplitigs.append(record.sequence + begin, i - begin);
+                if (i - begin >= (size_t)k) result.append(record.sequence + begin, i - begin);
                 begin = i + 1;
             }
+        }
+    };
+    gzFile fp = OpenFile(path);
+    try {
+        if (Threads() > 1) {
+            // One thread at a time reads (and decompresses) the file and the others parse the records.
+            ReadFastaInChunks<PackedSequences>(fp, read_records, [&](PackedSequences &chunk) { simplitigs.append(chunk); });
+        } else {
+            FastaReader reader(fp);
+            read_records(reader, simplitigs);
         }
     } catch (...) {
         gzclose(fp);

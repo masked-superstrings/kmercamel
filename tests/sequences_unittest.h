@@ -34,6 +34,40 @@ namespace {
         EXPECT_EQ(offset, sequences.total_length());
     }
 
+    TEST(Sequences, AppendSequences) {
+        std::mt19937_64 random(5);
+        for (int iteration = 0; iteration < 300; ++iteration) {
+            // Collections of sequences of various lengths (also none and empty ones) appended one after another.
+            PackedSequences all;
+            std::vector<std::string> strings;
+            const int collections = 1 + random() % 6;
+            for (int c = 0; c < collections; ++c) {
+                PackedSequences part;
+                const int count = random() % 5;
+                for (int i = 0; i < count; ++i) {
+                    std::string sequence(random() % (iteration % 3 == 0 ? 5 : 150), 'A');
+                    for (char &ch : sequence) ch = "ACGT"[random() % 4];
+                    ASSERT_TRUE(part.append(sequence));
+                    strings.push_back(sequence);
+                }
+                all.append(part);
+            }
+            ASSERT_EQ(strings.size(), all.size());
+            uint64_t offset = 0;
+            for (size_t i = 0; i < strings.size(); ++i) {
+                ASSERT_EQ(offset, all.offset(i));
+                ASSERT_EQ(strings[i], all.to_string(i)) << "iteration " << iteration << " sequence " << i;
+                offset += strings[i].size();
+            }
+            ASSERT_EQ(offset, all.total_length());
+            // Further sequences can be appended as usual.
+            ASSERT_TRUE(all.append("ACGTTGCA"));
+            ASSERT_EQ("ACGTTGCA", all.to_string(strings.size()));
+            all.shrink_to_fit();
+            for (size_t i = 0; i < strings.size(); ++i) ASSERT_EQ(strings[i], all.to_string(i));
+        }
+    }
+
     TEST(Sequences, LowerCaseAndInvalidCharacters) {
         PackedSequences sequences;
         EXPECT_TRUE(sequences.append("acgtAcGt"));

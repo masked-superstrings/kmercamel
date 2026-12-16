@@ -20,17 +20,10 @@ inline size_t LowerBoundLength(const PackedSequences &simplitigs, int k, bool co
     return res;
 }
 
-/// Same as LowerBoundLength for the k-mer overlap graph (as used by GlobalSparse / PartialPreSort).
+/// Same as LowerBoundLength for the given k-mers: they are first joined to simplitigs, which are among the joins
+/// with the largest overlap selected by the greedy computation of the cycle cover. The k-mers are released.
 template <typename kmer_t, typename kh_wrapper_t>
-size_t LowerBoundLengthSparse(kh_wrapper_t wrapper, std::vector<kmer_t> &kMers, int k, bool complements) {
-    auto cycle_cover = OverlapHamiltonianPathSparse(wrapper, kMers, k, complements, true);
-    WriteLog("Finished 2. part: Hamiltonian path.");
-    size_t n = kMers.size();
-    size_t res = n * k * (1 + complements);
-    for (auto &overlap : cycle_cover.second) {
-        res -= overlap;
-    }
-    res /= (1 + complements);
-    WriteLog("Finished 3. part: lower bound = " + std::to_string(res) + ".");
-    return res;
+size_t LowerBoundLengthSparse(kh_wrapper_t, std::vector<kmer_t> &kMers, int k, bool complements) {
+    PackedSequences simplitigs = SimplitigsFromKMers(kMers, k, complements);
+    return LowerBoundLength(simplitigs, k, complements);
 }

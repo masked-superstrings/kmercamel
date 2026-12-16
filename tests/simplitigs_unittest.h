@@ -7,6 +7,8 @@
 
 #include "kmer_types.h"
 
+#include <random>
+
 #include "gtest/gtest.h"
 typedef unsigned char byte;
 namespace {
@@ -110,9 +112,43 @@ namespace {
         };
 
         for (auto t : tests) {
-            auto got_result = simplitigs_from_fasta(path, t.k);
+            for (int threads : {1, 2, 4}) {
+                ScopedThreads scoped(threads);
+                auto got_result = simplitigs_from_fasta(path, t.k);
 
-            EXPECT_EQ(t.want_result, simplitigs_to_strings(got_result));
+                EXPECT_EQ(t.want_result, simplitigs_to_strings(got_result)) << "threads=" << threads;
+            }
+        }
+        std::remove(path.c_str());
+    }
+
+    // A larger file read by several threads in many chunks gives the same simplitigs as when read by one thread.
+    TEST(Simplitigs, SimplitigsFromFastaThreads) {
+        std::string path = (std::filesystem::temp_directory_path() / "kmercamel_simplitigs_threads_test.fa").string();
+        std::mt19937_64 random(21);
+        {
+            std::ofstream out(path);
+            for (int i = 0; i < 60000; ++i) {
+                out << ">" << i << " LN:i:0\n";
+                const size_t length = random() % 12 == 0 ? random() % 2000 : random() % 90;
+                std::string sequence(length, 'A');
+                for (char &c : sequence) c = (random() % 3000 == 0) ? 'N' : "ACGT"[random() % 4];
+                out << sequence << "\n";
+            }
+        }
+        for (int k : {5, 31}) {
+            std::vector<std::string> want;
+            {
+                ScopedThreads scoped(1);
+                want = simplitigs_to_strings(simplitigs_from_fasta(path, k));
+            }
+            ASSERT_GT(want.size(), size_t(10000));
+            for (int threads : {2, 3, 8}) {
+                ScopedThreads scoped(threads);
+                PackedSequences got = simplitigs_from_fasta(path, k);
+                ASSERT_EQ(want.size(), got.size());
+                ASSERT_TRUE(want == simplitigs_to_strings(got)) << "k=" << k << " threads=" << threads;
+            }
         }
         std::remove(path.c_str());
     }
