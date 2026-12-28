@@ -16,6 +16,8 @@
 
 #include <iostream>
 #include <string>
+#include <type_traits>
+#include <getopt.h>
 #include "unistd.h"
 #include "version.h"
 #include "masks.h"
@@ -86,6 +88,12 @@ int usage_subcommand(std::string subcommand) {
     if (subcommand == "compute" || subcommand == "lowerbound")
     std::cerr << "  -S       - optimize for the input being pre-computed simplitigs or unitigs (only with greedy)" << std::endl;
 
+    if (subcommand == "compute" || subcommand == "bms") {
+    std::cerr << "  -E, --memory-efficient" << std::endl;
+    std::cerr << "           - use a variant of greedy which needs several times less memory but more time and runs in a single" << std::endl;
+    std::cerr << "             thread" << (subcommand == "compute" ? " (only with -S)" : "") << std::endl;
+    }
+
     if (subcommand == "compute")
     std::cerr << "  -d INT   - d_max for local-greedy; default 5" << std::endl;
 
@@ -116,6 +124,9 @@ int usage_subcommand(std::string subcommand) {
 constexpr int MAX_K = 127;
 constexpr int MAX_THREADS = 1024;
 
+/// The long versions of the options of the subcommands with the memory-efficient variant.
+static const option MEMORY_EFFICIENT_OPTIONS[] = {{"memory-efficient", no_argument, nullptr, 'E'}, {nullptr, 0, nullptr, 0}};
+
 /// Set the number of threads given by the option; return false (after printing a message) if it is invalid.
 static bool set_threads(int threads, const char *option = "-t") {
     if (threads < 1 || threads > MAX_THREADS) {
@@ -124,6 +135,13 @@ static bool set_threads(int threads, const char *option = "-t") {
     }
     SetThreads(threads);
     return true;
+}
+
+/// Return false (after printing a message) if the memory-efficient variant was combined with more threads.
+static bool check_memory_efficient_threads(bool memory_efficient) {
+    if (!memory_efficient || Threads() == 1) return true;
+    std::cerr << "The memory-efficient variant (-E) uses a single thread; do not combine it with '-t'." << std::endl;
+    return false;
 }
 
 // For backward compatibility
@@ -257,6 +275,22 @@ int kmercamel(kh_wrapper_t wrapper, kmer_t kmer_type, std::string path, int k, i
     return 0;
 }
 
+/// Compute a masked superstring from simplitigs or unitigs by the memory-efficient variant of the greedy algorithm.
+int kmercamel_memory_efficient(std::string path, int k, std::ostream &of, bool complements) {
+    WriteLog("Started computation of a masked superstring from '" + path + "' (starting from simplitigs, memory-efficient variant).");
+    const CompactSequences simplitigs = compact_simplitigs_from_fasta(path, k);
+    if (simplitigs.empty()) {
+        std::cerr << "Path '" << path << "' contains no k-mers. Make sure that your file is a FASTA or gzipped FASTA." << std::endl;
+        return usage_subcommand("compute");
+    }
+    WriteName(path, "greedy", k, false, !complements, of);
+    WriteLog("Finished 1. part: simplitigs (" + std::to_string(simplitigs.size()) +
+             " simplitigs, l=" + std::to_string(simplitigs.total_length()) + ").");
+    GlobalCompact(simplitigs, of, k, complements);
+    of << std::endl;
+    return 0;
+}
+
 int camel_compute(int argc, char **argv) {
     std::string subcommand = "compute";
     std::string path;
@@ -274,11 +308,12 @@ int camel_compute(int argc, char **argv) {
     bool complements = true;
     bool d_set = false;
     bool assume_simplitigs = false;
+    bool memory_efficient = false;
     int opt;
     int threads = 1;
     uint16_t min_frequency = 1;
     try {
-        while ((opt = getopt(argc, argv, "k:d:a:o:huxM:Sz:t:"))  != -1) {
+        while ((opt = getopt_long(argc, argv, "k:d:a:o:huxM:Sz:t:E", MEMORY_EFFICIENT_OPTIONS, nullptr))  != -1) {
             switch(opt) {
                 case 't':
                     threads = std::stoi(optarg);
@@ -309,6 +344,9 @@ int camel_compute(int argc, char **argv) {
                     break;
                 case 'S':
                     assume_simplitigs = true;
+                    break;
+                case 'E':
+                    memory_efficient = true;
                     break;
                 case 'h':
                     usage_subcommand(subcommand);
@@ -355,9 +393,16 @@ int camel_compute(int argc, char **argv) {
     } else if (min_frequency != 1 && assume_simplitigs) {
         std::cerr << "Inputting simplitigs is not compatible with frequency filterring." << std::endl;
         return usage_subcommand(subcommand); 
-    } else if (!set_threads(threads)) {
+    } else if (memory_efficient && !assume_simplitigs) {
+        std::cerr << "The memory-efficient variant is possible only for the input being simplitigs or unitigs (-S)." << std::endl;
+        return usage_subcommand(subcommand);
+    } else if (memory_efficient && maskf != nullptr) {
+        std::cerr << "The memory-efficient variant does not output the mask maximizing number of ones. Use separately kmercamel maskopt." << std::endl;
+        return usage_subcommand(subcommand);
+    } else if (!set_threads(threads) || !check_memory_efficient_threads(memory_efficient)) {
         return usage_subcommand(subcommand);
     }
+    if (memory_efficient) return kmercamel_memory_efficient(path, k, *of, complements);
     if (k < 32) {
         return kmercamel(kmer_dict64_t(), kmer64_t(0), path, k, d_max, of, maskf, complements, false, algorithm, false, assume_simplitigs, min_frequency);
     } else if (k < 64) {
@@ -381,68 +426,12 @@ std::string BMSPrefix(std::string path) {
     return path;
 }
 
-int camel_bms(int argc, char **argv) {
-    std::string subcommand = "bms";
-    std::string path;
-    if (argc > 1 && std::string(argv[argc - 1]) != "-h") {
-        path = argv[argc - 1];
-        argc--;
-    }
-    int k = 0;
-    bool complements = true;
-    bool output_abundances = false;
-    std::string prefix;
-    int opt;
-    int threads = 1;
-    try {
-        while ((opt = getopt(argc, argv, "k:o:uAht:"))  != -1) {
-            switch(opt) {
-                case 't':
-                    threads = std::stoi(optarg);
-                    break;
-                case 'k':
-                    k = std::stoi(optarg);
-                    break;
-                case 'o':
-                    prefix = optarg;
-                    break;
-                case 'u':
-                    complements = false;
-                    break;
-                case 'A':
-                    output_abundances = true;
-                    break;
-                case 'h':
-                    usage_subcommand(subcommand);
-                    return 0;
-                default:
-                    return usage_subcommand(subcommand);
-            }
-        }
-    } catch (std::invalid_argument&) {
-        return usage_subcommand(subcommand);
-    }
-    if (path.empty()) {
-        std::cerr << "Required positional parameter path to the file not set." << std::endl;
-        return usage_subcommand(subcommand);
-    }
-    if (k == 0) {
-        std::cerr << "Required parameter k not set." << std::endl;
-        return usage_subcommand(subcommand);
-    } else if (k < 0) {
-        std::cerr << "k must be positive." << std::endl;
-        return usage_subcommand(subcommand);
-    } else if (k > MAX_K) {
-        std::cerr << "k > " << MAX_K << " not supported." << std::endl;
-        return usage_subcommand(subcommand);
-    } else if (!set_threads(threads)) {
-        return usage_subcommand(subcommand);
-    }
-    if (prefix.empty()) prefix = BMSPrefix(path);
-
-    WriteLog("Started computation of BMS from unitigs '" + path + "'.");
-    RawVector<int64_t> abundances;
-    PackedSequences unitigs;
+/// Compute the BMS archive with the given prefix from the unitigs, either by the common or the memory-efficient variant.
+template <bool MEMORY_EFFICIENT>
+int kmercamel_bms(std::string path, int k, const std::string &prefix, bool complements, bool output_abundances) {
+    WriteLog("Started computation of BMS from unitigs '" + path + "'" + (MEMORY_EFFICIENT ? " (memory-efficient variant)" : "") + ".");
+    std::conditional_t<MEMORY_EFFICIENT, CompactIntegers, RawVector<int64_t>> abundances;
+    std::conditional_t<MEMORY_EFFICIENT, CompactSequences, PackedSequences> unitigs;
     try {
         unitigs = ReadUnitigs(path, k, output_abundances ? &abundances : nullptr);
     } catch (std::exception &e) {
@@ -467,9 +456,8 @@ int camel_bms(int argc, char **argv) {
             return 1;
         }
     }
-    std::ostream *abundancesf = output_abundances ? &outputs[3] : nullptr;
-    const RawVector<int64_t> *abundancesp = output_abundances ? &abundances : nullptr;
-    BMS(unitigs, k, complements, outputs[0], outputs[1], outputs[2], abundancesp, abundancesf);
+    BMS(unitigs, k, complements, outputs[0], outputs[1], outputs[2],
+        output_abundances ? &abundances : nullptr, output_abundances ? &outputs[3] : nullptr);
     for (size_t i = 0; i < extensions.size(); ++i) {
         outputs[i].close();
         if (!outputs[i]) {
@@ -483,6 +471,72 @@ int camel_bms(int argc, char **argv) {
         return joined;
     }() + "}.");
     return 0;
+}
+
+int camel_bms(int argc, char **argv) {
+    std::string subcommand = "bms";
+    std::string path;
+    if (argc > 1 && std::string(argv[argc - 1]) != "-h") {
+        path = argv[argc - 1];
+        argc--;
+    }
+    int k = 0;
+    bool complements = true;
+    bool output_abundances = false;
+    bool memory_efficient = false;
+    std::string prefix;
+    int opt;
+    int threads = 1;
+    try {
+        while ((opt = getopt_long(argc, argv, "k:o:uAht:E", MEMORY_EFFICIENT_OPTIONS, nullptr))  != -1) {
+            switch(opt) {
+                case 't':
+                    threads = std::stoi(optarg);
+                    break;
+                case 'k':
+                    k = std::stoi(optarg);
+                    break;
+                case 'o':
+                    prefix = optarg;
+                    break;
+                case 'u':
+                    complements = false;
+                    break;
+                case 'A':
+                    output_abundances = true;
+                    break;
+                case 'E':
+                    memory_efficient = true;
+                    break;
+                case 'h':
+                    usage_subcommand(subcommand);
+                    return 0;
+                default:
+                    return usage_subcommand(subcommand);
+            }
+        }
+    } catch (std::invalid_argument&) {
+        return usage_subcommand(subcommand);
+    }
+    if (path.empty()) {
+        std::cerr << "Required positional parameter path to the file not set." << std::endl;
+        return usage_subcommand(subcommand);
+    }
+    if (k == 0) {
+        std::cerr << "Required parameter k not set." << std::endl;
+        return usage_subcommand(subcommand);
+    } else if (k < 0) {
+        std::cerr << "k must be positive." << std::endl;
+        return usage_subcommand(subcommand);
+    } else if (k > MAX_K) {
+        std::cerr << "k > " << MAX_K << " not supported." << std::endl;
+        return usage_subcommand(subcommand);
+    } else if (!set_threads(threads) || !check_memory_efficient_threads(memory_efficient)) {
+        return usage_subcommand(subcommand);
+    }
+    if (prefix.empty()) prefix = BMSPrefix(path);
+    if (memory_efficient) return kmercamel_bms<true>(path, k, prefix, complements, output_abundances);
+    return kmercamel_bms<false>(path, k, prefix, complements, output_abundances);
 }
 
 int camel_bms_to_unitigs(int argc, char **argv) {

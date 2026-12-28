@@ -204,6 +204,12 @@ namespace sequences_detail {
     }
 }
 
+/// The place of a sequence among all nucleotides of a collection of sequences.
+struct SequencePlace {
+    uint64_t offset;
+    size_t length;
+};
+
 /// A collection of nucleotide sequences (such as simplitigs or unitigs) over ACGT,
 /// stored consecutively in a single array with two bits per nucleotide.
 class PackedSequences {
@@ -252,6 +258,7 @@ public:
     uint64_t offset(size_t index) const { return offsets_[index]; }
     /// The number of nucleotides of the given sequence.
     size_t length(size_t index) const { return offsets_[index + 1] - offsets_[index]; }
+    SequencePlace place(size_t index) const { return {offset(index), length(index)}; }
     /// The total number of nucleotides.
     uint64_t total_length() const { return total_; }
 

@@ -12,6 +12,7 @@
   * [BMS archives of unitigs](#bms-archives-of-unitigs)
   * [k-mer set indexing](#k-mer-set-indexing)
   * [Multithreading](#multithreading)
+  * [Memory-efficient variant](#memory-efficient-variant)
   * [Time and memory](#time-and-memory)
 * [Detailed instructions](#detailed-instructions)
 * [How it works](#how-it-works)
@@ -130,6 +131,19 @@ All steps run in parallel: reading the input, collecting the $k$-mers, computing
 - With more than one thread, the threads choose among equally long overlaps in the order in which they get to them, so **the superstring may differ between runs** (in the order and orientation of its parts and slightly in its length). It is always a result of the BIGREEDY algorithm for some tie-breaking and it represents exactly the same $k$-mers. With one thread, the output is always the same. The results of `lowerbound` and `maskopt` do not depend on the number of threads.
 - A gzipped input is decompressed by a single thread (about 3 seconds per GB of the decompressed input), which limits the speedup for inputs which are otherwise processed quickly, such as unitigs. Uncompressed inputs are read several times faster, also from the standard input: e.g., `zstd -dc unitigs.fa.zst | kmercamel bms -k 31 -t 8 -o unitigs -`.
 
+### Memory-efficient variant
+
+For very large sets of unitigs or simplitigs, `bms` and `compute -S` have a variant of the BIGREEDY algorithm which needs several times less memory. It is selected by the option `-E` (or `--memory-efficient`):
+```
+kmercamel bms -k 31 -A -E unitigs.fa                                 # BMS archive using little memory
+kmercamel compute -k 31 -o ms.msfa -S -E simplitigs.fa               # MS using little memory
+```
+
+- It needs two bits per nucleotide of the input plus about 11-14 bytes per unitig/simplitig (including the abundances for `bms -A`), instead of the 40-70 bytes given [below](#time-and-memory) for the default variant. For example, for $k = 31$ and unitigs with only 3.7 $k$-mers on average, this is about 43-47 bits per $k$-mer (depending on the number of the unitigs).
+- It uses a single thread, so it cannot be combined with `-t`, and it takes about 1.5-2 times longer than the default variant with one thread. E.g., for 37.9M unitigs with 2.8G nucleotides ($k = 31$), `bms -A` takes 30 seconds and 1.2 GB of memory with `-E`, and 20 seconds and 3.2 GB without it (on a laptop with Apple M4).
+- The superstring is a result of the BIGREEDY algorithm as well, but ties among equally long overlaps are broken in a different way, so it differs from the superstring of the default variant (also slightly in its length). It is always the same for the same input.
+- For `compute`, the input has to be simplitigs or unitigs (`-S`), and the mask maximizing ones (`-M`) is not available; use `maskopt` afterwards, which needs more memory, however.
+
 ### Time and memory
 
 The following measurements are from a desktop computer with a 6-core CPU (AMD Ryzen 5 3600, 12 hardware threads) for $k = 31$ and gzipped inputs.
@@ -154,6 +168,7 @@ kmercamel compute -k 31 -o ms.msfa -z 2 yourfile.fa                  # Represent
 kmercamel compute -k 31 -o ms.msfa -u yourfile.fa                    # Treat k-mer and its reverse complement as distinct
 kmercamel compute -k 31 -o ms.msfa -M ms-max-one.msfa yourfile.fa    # Also store MS with maximum ones
 kmercamel compute -k 31 -o ms.msfa -t 8 yourfile.fa                  # Use 8 threads (see Multithreading above)
+kmercamel compute -k 31 -o ms.msfa -S -E simplitigs.fa               # Use little memory (see Memory-efficient variant above)
 ```
 If the input file are simplitigs (or eulertigs), the execution can be significantly speeded up by adding the `-S` flag.
 However, note that if `-S` is used with matchtigs (SPSS with repetitions), it may result it unnecessarily long outputs. The output will still be correct, but the default masks are not guaranteed to be min-one.
@@ -186,6 +201,7 @@ Compute the BMS archive from unitigs (see [above](#bms-archives-of-unitigs)):
 kmercamel bms -k 31 unitigs.fa                # Superstring, mask, and unitig joins
 kmercamel bms -k 31 -A -o out unitigs.fa.gz   # Also abundances; output to out.superstr, out.mask, out.joins, out.abundances
 kmercamel bms -k 31 -t 8 unitigs.fa           # Use 8 threads
+kmercamel bms -k 31 -E unitigs.fa             # Use little memory (and a single thread)
 kmercamel bms2unitigs -k 31 -A out            # Decode the unitigs with abundances from the archive to out.unitigs.fa
 ```
 
@@ -235,6 +251,7 @@ it keeps the $k$-mers as strings, so it is meant for inputs with up to a few mil
 The `bms` and `bms2unitigs` subcommands are tested by `make bmstest`, which runs `python3 tests/bms_test.py`, checks BMS archives of simplitigs for several $k$ by `bms_verify`, and checks that `bms2unitigs` decodes the input simplitigs from them.
 This checker (`tests/bms_verify.cpp`, built by `make bms_verify`) decodes the unitigs from an archive, compares them with the input, and verifies that the superstring
 can be produced by the greedy algorithm; run it as `./bms_verify -k 31 unitigs.fa PREFIX` (with `-u` for archives computed with `-u`).
+The same checks are done for the memory-efficient variant (`-E`) of `bms` and `compute`.
 
 To run all the test, simply run `make test`.
 

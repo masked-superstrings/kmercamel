@@ -370,8 +370,8 @@ inline uint64_t ReverseComplement64(uint64_t nucleotides, unsigned count) {
 }
 
 /// The given number of nucleotides at the given position.
-template <int W>
-inline WideKey<W> FetchWide(const PackedSequences &sequences, uint64_t position, int length) {
+template <int W, typename SequencesT>
+inline WideKey<W> FetchWide(const SequencesT &sequences, uint64_t position, int length) {
     WideKey<W> key;
     for (int i = 0; i < W; ++i) key.words[i] = 0;
     for (int word = W - 1; length > 0; --word) {
@@ -383,8 +383,8 @@ inline WideKey<W> FetchWide(const PackedSequences &sequences, uint64_t position,
 }
 
 /// The reverse complement of the given number of nucleotides at the given position.
-template <int W>
-inline WideKey<W> FetchWideReverseComplement(const PackedSequences &sequences, uint64_t position, int length) {
+template <int W, typename SequencesT>
+inline WideKey<W> FetchWideReverseComplement(const SequencesT &sequences, uint64_t position, int length) {
     WideKey<W> key;
     for (int i = 0; i < W; ++i) key.words[i] = 0;
     int done = 0;
@@ -2047,11 +2047,34 @@ namespace greedy_detail {
     /// The number of characters which may be written by DecodeSimplitig behind the decoded ones.
     constexpr size_t DECODE_OVERRUN = 31;
 
-    /// Write the nucleotides [from, to) of the simplitig (or of its reverse complement) as characters.
+    /// Write the nucleotides [from, to) of the simplitig at the given place (or of its reverse complement) as characters.
     /// Up to DECODE_OVERRUN more characters may be written behind them.
-    inline void DecodeSimplitig(const PackedSequences &simplitigs, size_t index, bool reversed, size_t from, size_t to, char *out) {
-        if (!reversed) simplitigs.decode_overrunning(simplitigs.offset(index) + from, to - from, out);
-        else simplitigs.decode_reverse_complement_overrunning(simplitigs.offset(index) + simplitigs.length(index) - to, to - from, out);
+    template <typename SequencesT>
+    inline void DecodeSimplitig(const SequencesT &simplitigs, const SequencePlace &simplitig, bool reversed, size_t from, size_t to, char *out) {
+        if (!reversed) simplitigs.decode_overrunning(simplitig.offset + from, to - from, out);
+        else simplitigs.decode_reverse_complement_overrunning(simplitig.offset + simplitig.length - to, to - from, out);
+    }
+
+    /// The length of a masked superstring, or of its part, and the statistics of its mask minimizing the number of ones.
+    struct SuperstringStatistics {
+        size_t length = 0;
+        MaskStatistics mask;
+    };
+
+    /// Write the part of the masked superstring (with the mask minimizing the number of ones) for the simplitig
+    /// at the given place given its overlap with the next simplitig (or -1).
+    template <typename SequencesT>
+    inline void WriteMaskedSimplitig(const SequencesT &simplitigs, const SequencePlace &simplitig, bool reversed, int next_overlap,
+                                     int k, OutputBuffer &out, SuperstringStatistics &statistics) {
+        // All nucleotides are printed except for those overlapping with the next simplitig.
+        const size_t printed = simplitig.length - std::max(next_overlap, 0);
+        const size_t masked = simplitig.length - k + 1;
+        char *place = out.reserve(printed, DECODE_OVERRUN);
+        DecodeSimplitig(simplitigs, simplitig, reversed, 0, printed, place);
+        ToLowerCase(place + masked, printed - masked);
+        statistics.mask.Add(true, masked);
+        statistics.mask.Add(false, printed - masked);
+        statistics.length += printed;
     }
 
     /// The number of simplitigs whose output is formatted at once by a thread, and whether it is worth using more threads.
@@ -2078,13 +2101,13 @@ size_t SuperstringFromPath(kh_wrapper_t, kmer_t, const SimplitigJoins &joins, co
     using greedy_detail::OutputBuffer;
     /// The results for a part of the path.
     struct Part {
-        size_t length = 0;
-        MaskStatistics min_stats, max_stats;
+        greedy_detail::SuperstringStatistics min_one;
+        MaskStatistics max_stats;
     };
     Part total;
     auto add_part = [&total](Part &part) {
-        total.length += part.length;
-        total.min_stats.Append(part.min_stats);
+        total.min_one.length += part.min_one.length;
+        total.min_one.mask.Append(part.min_one.mask);
         total.max_stats.Append(part.max_stats);
     };
     const SimplitigPath path(joins, complements);
@@ -2094,16 +2117,7 @@ size_t SuperstringFromPath(kh_wrapper_t, kmer_t, const SimplitigJoins &joins, co
         // Write the simplitigs at the given positions of the path.
         auto format = [&](size_t begin, size_t end, OutputBuffer &out, Part &part) {
             path.ForEach(begin, end, [&](size_t index, bool reversed, int, int next_overlap) {
-                size_t simplitig_length = simplitigs.length(index);
-                // All nucleotides are printed except for those overlapping with the next simplitig.
-                size_t printed = simplitig_length - std::max(next_overlap, 0);
-                size_t masked = simplitig_length - k + 1;
-                char *place = out.reserve(printed, greedy_detail::DECODE_OVERRUN);
-                greedy_detail::DecodeSimplitig(simplitigs, index, reversed, 0, printed, place);
-                greedy_detail::ToLowerCase(place + masked, printed - masked);
-                part.min_stats.Add(true, masked);
-                part.min_stats.Add(false, printed - masked);
-                part.length += printed;
+                greedy_detail::WriteMaskedSimplitig(simplitigs, simplitigs.place(index), reversed, next_overlap, k, out, part.min_one);
             }, &simplitigs);
         };
         if (batches) {
@@ -2114,8 +2128,8 @@ size_t SuperstringFromPath(kh_wrapper_t, kmer_t, const SimplitigJoins &joins, co
             OutputBuffer out(of);
             format(0, n, out, total);
         }
-        WriteSuperstringLog(total.length, "min-one", total.min_stats);
-        return total.length;
+        WriteSuperstringLog(total.min_one.length, "min-one", total.min_one.mask);
+        return total.min_one.length;
     }
 
     // Output also the mask maximizing the number of ones, for which the set of the represented k-mers is needed.
@@ -2134,14 +2148,14 @@ size_t SuperstringFromPath(kh_wrapper_t, kmer_t, const SimplitigJoins &joins, co
             path.At(begin - 1, [&](size_t index, bool reversed) {
                 size_t simplitig_length = simplitigs.length(index);
                 current.resize(k + greedy_detail::DECODE_OVERRUN);
-                greedy_detail::DecodeSimplitig(simplitigs, index, reversed, simplitig_length - k, simplitig_length, &current[0]);
+                greedy_detail::DecodeSimplitig(simplitigs, simplitigs.place(index), reversed, simplitig_length - k, simplitig_length, &current[0]);
                 for (int i = 0; i < k; ++i) last = (last << 2) | kmer_t(nucleotideToInt[(uint8_t)current[i]]);
             });
         }
         path.ForEach(begin, end, [&](size_t index, bool reversed, int previous_overlap, int next_overlap) {
             size_t simplitig_length = simplitigs.length(index);
             current.resize(simplitig_length + greedy_detail::DECODE_OVERRUN);
-            greedy_detail::DecodeSimplitig(simplitigs, index, reversed, 0, simplitig_length, &current[0]);
+            greedy_detail::DecodeSimplitig(simplitigs, simplitigs.place(index), reversed, 0, simplitig_length, &current[0]);
             if (previous_overlap >= 0) {
                 // The mask of the k-mers starting in the previous simplitig and ending in this one.
                 for (int j = 0; j < k - previous_overlap - 1; ++j) {
@@ -2153,8 +2167,8 @@ size_t SuperstringFromPath(kh_wrapper_t, kmer_t, const SimplitigJoins &joins, co
             }
             size_t printed = simplitig_length - std::max(next_overlap, 0);
             size_t masked = simplitig_length - k + 1;
-            part.min_stats.Add(true, masked);
-            part.min_stats.Add(false, printed - masked);
+            part.min_one.mask.Add(true, masked);
+            part.min_one.mask.Add(false, printed - masked);
             part.max_stats.Add(true, masked);
             std::memcpy(mask_out.reserve(masked), current.data(), masked);
             last = 0;
@@ -2165,7 +2179,7 @@ size_t SuperstringFromPath(kh_wrapper_t, kmer_t, const SimplitigJoins &joins, co
             std::memcpy(out.reserve(printed), current.data(), printed);
             // The trailing k-1 characters.
             if (next_overlap < 0) std::memcpy(mask_out.reserve(k - 1), current.data() + masked, k - 1);
-            part.length += printed;
+            part.min_one.length += printed;
         }, &simplitigs);
     };
     if (batches) {
@@ -2177,9 +2191,9 @@ size_t SuperstringFromPath(kh_wrapper_t, kmer_t, const SimplitigJoins &joins, co
         format(0, n, out, mask_out, total);
     }
     (*maskf) << std::endl;
-    WriteSuperstringLog(total.length, "min-one", total.min_stats);
-    WriteSuperstringLog(total.length, "max-one", total.max_stats);
-    return total.length;
+    WriteSuperstringLog(total.min_one.length, "min-one", total.min_one.mask);
+    WriteSuperstringLog(total.min_one.length, "max-one", total.max_stats);
+    return total.min_one.length;
 }
 
 /// Get the approximated shortest superstring of the k-mers of the given simplitigs using the global greedy algorithm.

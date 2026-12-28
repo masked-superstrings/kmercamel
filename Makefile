@@ -20,7 +20,8 @@ test: cpptest bmstest kmertest verify
 # Besides the tests of the command line, check on simplitigs for several k that the BMS archives contain a greedy
 # superstring of the input (by a checker which is independent of the implementation of the greedy algorithm),
 # and that bms2unitigs decodes the input simplitigs from the archives computed with -u (which keep their orientation).
-bmstest: kmercamel bms_verify
+# The same is checked for the memory-efficient variant (-E), also for the masked superstrings computed by it.
+bmstest: kmercamel bms_verify ms_verify
 	python3 $(TESTS)/bms_test.py
 	mkdir -p bin
 	for k in 13 31 63 127; do \
@@ -29,6 +30,14 @@ bmstest: kmercamel bms_verify
 		./bms_verify -k $$k bin/spss-k$$k.fa bin/bms-k$$k && \
 		./kmercamel bms -k $$k -t 4 -o bin/bms-k$$k bin/spss-k$$k.fa 2> /dev/null && \
 		./bms_verify -k $$k bin/spss-k$$k.fa bin/bms-k$$k && \
+		./kmercamel bms -k $$k -E -o bin/bms-k$${k}e bin/spss-k$$k.fa 2> /dev/null && \
+		./bms_verify -k $$k bin/spss-k$$k.fa bin/bms-k$${k}e && \
+		./kmercamel bms -k $$k -E -u -o bin/bms-k$${k}eu bin/spss-k$$k.fa 2> /dev/null && \
+		./bms_verify -k $$k -u bin/spss-k$$k.fa bin/bms-k$${k}eu && \
+		./kmercamel compute -k $$k -S -E -o bin/ms-k$${k}e.fa bin/spss-k$$k.fa 2> /dev/null && \
+		./ms_verify -k $$k bin/spss-k$$k.fa bin/ms-k$${k}e.fa && \
+		./kmercamel compute -k $$k -S -E -u -o bin/ms-k$${k}eu.fa bin/spss-k$$k.fa 2> /dev/null && \
+		./ms_verify -k $$k -u bin/spss-k$$k.fa bin/ms-k$${k}eu.fa && \
 		./kmercamel bms -k $$k -u -o bin/bms-k$${k}u bin/spss-k$$k.fa 2> /dev/null && \
 		./bms_verify -k $$k -u bin/spss-k$$k.fa bin/bms-k$${k}u && \
 		./kmercamel bms2unitigs -k $$k bin/bms-k$${k}u 2> /dev/null && \

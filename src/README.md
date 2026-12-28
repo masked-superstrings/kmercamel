@@ -101,6 +101,36 @@ When writing the superstring, the order of the simplitigs is first obtained by f
 and the simplitigs are then prefetched ahead of their decoding. With more threads, the path is cut into batches which are decoded at the same time and written in order.
 For the mask maximizing the number of ones (`-M`), the *k*-mers at the boundaries of the simplitigs are looked up in the sorted set of the *k*-mers of the simplitigs.
 
+### Memory-efficient variant
+
+The option `-E` selects a variant of the global greedy for simplitigs which uses as little memory as possible and a single thread (`global_compact.h`).
+Besides a working space, it keeps only the following data (`compact_sequences.h`) for *n* simplitigs:
+- The nucleotides, two bits each. They are in blocks of a fixed size, so the collection grows without being copied.
+- The lengths of the simplitigs (minus *k*) and, if needed, the abundances, as prefix sums in the Elias-Fano representation, which takes about *2 + log2(1 + average)* bits per number.
+  The numbers are split into segments of 4096, so that each segment has a suitable number of low bits and can be created while reading the input.
+- For each of the *2n* ends, a *link* with the lowest possible number of bits, *log2(2n)* rounded up: for a free end, it is the other end of its path of simplitigs, for a joined end, the end joined to it.
+- For each end, one bit telling whether it is free and one bit telling whether it is a candidate for being joined with the current overlap.
+
+The overlaps are not stored, as joined ends always have the longest possible overlap (at most *k-1*), so it is found again when writing the superstring:
+if two ends joined with overlap *d* overlapped also by *d' > d* nucleotides, they were both free when processing *d'* and as they were not joined, they were the two ends of the same path;
+this does not change as long as both are free, so they could not be joined with overlap *d* either.
+
+The algorithm goes over the overlap lengths *d* from *k-1* down to 0 as the default variant. Instead of having sorted lists of prefixes and suffixes, it goes for each *d* several times through all simplitigs in their order,
+and it computes for each free end its *canonical string* of length *d* and whether the simplitig (or its reverse complement) starts or ends with it at this end;
+two ends may be joined if they have the same canonical string and one of them is starting and the other one ending.
+1. If there are more free ends than what fits into the working space, most of the ends which overlap with no other one are filtered out, similarly as by a Bloom filter:
+   the first pass marks in a table of two bits for each hash value whether there is a starting and an ending end with this value, and the second pass keeps only the ends for whose value both are marked.
+   This is repeated (with another hash function) as long as it helps.
+2. The remaining ends are collected in the working space with the hashes of their canonical strings and sorted by them, and the ends in each group with the same string are joined.
+   If there are too many ends for the working space (which is usually the case only for *d = k-1*), this is done separately for several ranges of the hashes; if some range turns out to have too many ends, it is made smaller on the fly.
+   For *d <= 30* (or slightly less with more than 2^33 simplitigs), the hash is a permutation of all strings of length *d*, otherwise the strings with the same hash are compared.
+3. If the ends with a single hash do not fit into the working space (which happens for low *d* or for highly repetitive strings), they are joined while going through the simplitigs by two cursors, one for the starting and one for the ending ends, without storing the ends.
+
+The working space takes two bytes per simplitig (at least 16 MB); a larger one would only make the computation slightly faster by decreasing the number of the ranges.
+The superstring is written while following the path of simplitigs, which are prefetched several steps ahead.
+
+### Implementation and tests
+
 The global greedy is implemented in the `global.h` file. The results for random inputs are checked in the unit tests by
 an independent implementation of the conditions that a result of the greedy algorithm has to satisfy (`tests/greedy_verifier.h`), also for several threads;
 `tests/ms_verify.cpp` (built by `make ms_verify`) applies the same check to a masked superstring computed from a FASTA file, where the *k*-mers themselves are the joined strings.
