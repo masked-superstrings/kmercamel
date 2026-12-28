@@ -12,9 +12,11 @@
 #include "local.h"
 #include "khash_utils.h"
 #include "sequences.h"
+#include "compact_sequences.h"
 #include "fasta_reader.h"
 
 // Simplitigs are stored as PackedSequences, i.e., consecutively with two bits per nucleotide.
+// The memory-efficient variant of the greedy algorithm uses CompactSequences instead.
 
 /// Return the number of k-mers in the given simplitig.
 inline size_t kmers_in_simplitig(const PackedSequences &simplitigs, size_t index, int k) {
@@ -63,27 +65,30 @@ std::vector<kmer_t> simplitigs_to_kmer_vec(kmer_t kmer_type, const PackedSequenc
     return result;
 }
 
-/// Read the simplitigs (or unitigs) from the given FASTA file.
+/// Append the simplitigs of the records of the reader to the given collection (PackedSequences or CompactSequences).
 /// Sequences are split at characters other than ACGT (in any case) and the parts shorter than k are skipped,
-/// i.e., the k-mers of the simplitigs are those of the file.
+/// i.e., the k-mers of the simplitigs are those of the records.
+template <typename SequencesT>
+void append_simplitigs(FastaReader &reader, int k, SequencesT &simplitigs) {
+    FastaReader::Record record;
+    while (reader.next(record)) {
+        if (record.length < (size_t)k) continue;
+        if (simplitigs.append(record.sequence, record.length)) continue;
+        // There is a character other than ACGT.
+        size_t begin = 0;
+        for (size_t i = 0; i <= record.length; ++i) {
+            if (i < record.length && nucleotideToInt[(uint8_t)record.sequence[i]] < 4) continue;
+            if (i - begin >= (size_t)k) simplitigs.append(record.sequence + begin, i - begin);
+            begin = i + 1;
+        }
+    }
+}
+
+/// Read the simplitigs (or unitigs) from the given FASTA file (see append_simplitigs).
 /// The input is not checked to actually consist of simplitigs.
 inline PackedSequences simplitigs_from_fasta(std::string &path, int k) {
     PackedSequences simplitigs;
-    // Append the simplitigs of the records of the reader.
-    auto read_records = [k](FastaReader &reader, PackedSequences &result) {
-        FastaReader::Record record;
-        while (reader.next(record)) {
-            if (record.length < (size_t)k) continue;
-            if (result.append(record.sequence, record.length)) continue;
-            // There is a character other than ACGT.
-            size_t begin = 0;
-            for (size_t i = 0; i <= record.length; ++i) {
-                if (i < record.length && nucleotideToInt[(uint8_t)record.sequence[i]] < 4) continue;
-                if (i - begin >= (size_t)k) result.append(record.sequence + begin, i - begin);
-                begin = i + 1;
-            }
-        }
-    };
+    auto read_records = [k](FastaReader &reader, PackedSequences &result) { append_simplitigs(reader, k, result); };
     gzFile fp = OpenFile(path);
     try {
         if (Threads() > 1) {
@@ -99,6 +104,14 @@ inline PackedSequences simplitigs_from_fasta(std::string &path, int k) {
     }
     gzclose(fp);
     simplitigs.shrink_to_fit();
+    return simplitigs;
+}
+
+/// As simplitigs_from_fasta, but for the memory-efficient variant of the greedy algorithm.
+inline CompactSequences compact_simplitigs_from_fasta(std::string &path, int k) {
+    CompactSequences simplitigs(k);
+    ReadFromFasta(path, [&](FastaReader &reader) { append_simplitigs(reader, k, simplitigs); });
+    simplitigs.finish();
     return simplitigs;
 }
 

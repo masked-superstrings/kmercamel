@@ -284,6 +284,71 @@ namespace {
         }
     }
 
+    // The memory-efficient variant reads the same unitigs and abundances, and the decoded archive contains each unitig
+    // with its abundance. (That the superstring is a greedy one is tested in global_compact_unittest.h.)
+    TEST(BMS, MemoryEfficient) {
+        std::string path = (std::filesystem::temp_directory_path() / "kmercamel_bms_memory_efficient_test.fa").string();
+        std::mt19937_64 random(21);
+        for (int test = 0; test < 60; ++test) {
+            const int k = std::vector<int>{1, 2, 5, 9, 31, 33, 64, 127}[random() % 8];
+            const bool complements = random() % 2;
+            const size_t count = test % 10 == 0 ? 10000 : 1 + random() % 300;
+            {
+                std::ofstream out(path);
+                for (size_t i = 0; i < count; ++i) {
+                    std::string sequence(k + random() % 30, 'A');
+                    for (char &c : sequence) c = "ACGT"[random() % 4];
+                    out << ">" << i << " ka:f:" << (random() % 20 == 0 ? random() % 1000000 : random() % 10) << "." << (random() % 10) << "\n" << sequence << "\n";
+                }
+            }
+            RawVector<int64_t> abundances;
+            const PackedSequences unitigs = ReadUnitigs(path, k, &abundances);
+            CompactIntegers compact_abundances;
+            const CompactSequences compact = ReadUnitigs(path, k, &compact_abundances);
+            ASSERT_EQ(count, compact.size());
+            ASSERT_EQ(count, compact_abundances.size());
+            std::multiset<std::pair<std::string, std::string>> want, got;
+            auto normalize = [&](std::string unitig) {
+                std::string reverse(unitig.rbegin(), unitig.rend());
+                for (char &c : reverse) c = c == 'A' ? 'T' : c == 'C' ? 'G' : c == 'G' ? 'C' : 'A';
+                return complements ? std::min(unitig, reverse) : unitig;
+            };
+            for (size_t i = 0; i < count; ++i) {
+                ASSERT_EQ(unitigs.to_string(i), compact.to_string(i));
+                ASSERT_EQ(abundances[i], (int64_t)compact_abundances[i]);
+                want.emplace(normalize(unitigs.to_string(i)), std::to_string(abundances[i] / 10) + "." + std::to_string(abundances[i] % 10));
+            }
+            std::stringstream superstring, mask, joins, abundances_out;
+            const size_t length = BMS(compact, k, complements, superstring, mask, joins, &compact_abundances, &abundances_out);
+            ASSERT_EQ(length + 1, superstring.str().size());
+            std::ostringstream decoded;
+            ASSERT_EQ(count, BMSToUnitigs(superstring, mask, joins, &abundances_out, k, decoded));
+            std::istringstream lines(decoded.str());
+            std::string header, sequence;
+            while (std::getline(lines, header) && std::getline(lines, sequence)) {
+                got.emplace(normalize(sequence), header.substr(header.find("ka:f:") + 5));
+            }
+            ASSERT_TRUE(want == got) << "k=" << k << " complements=" << complements << " count=" << count;
+
+            // The masked superstring is the same, only in a different format.
+            std::stringstream masked;
+            ASSERT_EQ(length, GlobalCompact(compact, masked, k, complements));
+            const std::string superstring_text = superstring.str(), mask_text = mask.str(), masked_text = masked.str();
+            ASSERT_EQ(length, masked_text.size());
+            for (size_t i = 0; i < length; ++i) {
+                ASSERT_EQ(superstring_text[i], toupper(masked_text[i]));
+                ASSERT_EQ(mask_text[i] == '1', (bool)isupper(masked_text[i]));
+            }
+        }
+        {
+            std::ofstream out(path);
+            out << ">0 ka:f:-1.0\nACGT\n";
+        }
+        CompactIntegers abundances;
+        EXPECT_THROW(ReadUnitigs(path, 3, &abundances), std::invalid_argument);
+        std::remove(path.c_str());
+    }
+
     TEST(BMS, BMSToUnitigsErrors) {
         std::string abundances = "1\n2\n";
         // Different lengths.

@@ -17,6 +17,7 @@
 #include "fasta_reader.h"
 #include "simplitigs.h"
 #include "global.h"
+#include "global_compact.h"
 
 /// BMS (BiGreedy Masked Superstring) storage format, see Note S6 of the KmerCamel paper.
 /// A BMS archive is computed from unitigs and consists of:
@@ -97,26 +98,34 @@ inline int64_t ParseUnitigAbundance(const std::string &comment) {
     return ParseUnitigAbundance(comment.data(), comment.size());
 }
 
+/// Append the unitigs of the records of the reader to the given collection (PackedSequences or CompactSequences) and,
+/// if abundances is not null, also their abundances from the headers to the given sequence of numbers.
+template <typename SequencesT, typename AbundancesT>
+void AppendUnitigs(FastaReader &reader, int k, SequencesT &unitigs, AbundancesT *abundances) {
+    FastaReader::Record record;
+    while (reader.next(record)) {
+        if (record.length < (size_t)k) {
+            throw std::invalid_argument("sequence '" + std::string(record.name, record.name_length) + "' is shorter than k");
+        }
+        if (!unitigs.append(record.sequence, record.length)) {
+            throw std::invalid_argument("sequence '" + std::string(record.name, record.name_length) + "' contains a non-ACGT character");
+        }
+        if (abundances != nullptr) {
+            const int64_t abundance = ParseUnitigAbundance(record.comment, record.comment_length);
+            if (std::is_same<AbundancesT, CompactIntegers>::value && abundance < 0) {
+                throw std::invalid_argument("sequence '" + std::string(record.name, record.name_length) +
+                                            "' has a negative abundance, which the memory-efficient variant does not support");
+            }
+            abundances->push_back(abundance);
+        }
+    }
+}
+
 /// Read unitigs from the given FASTA file.
 /// If abundances is not null, also read the abundance of each unitig from its header.
 /// The input is not checked to actually consist of unitigs; only that each sequence is over ACGT and has length at least k.
 inline PackedSequences ReadUnitigs(std::string &path, int k, RawVector<int64_t> *abundances) {
     PackedSequences unitigs;
-    // Append the unitigs (and abundances) of the records of the reader.
-    auto read_records = [k](FastaReader &reader, PackedSequences &result, RawVector<int64_t> *result_abundances) {
-        FastaReader::Record record;
-        while (reader.next(record)) {
-            if (record.length < (size_t)k) {
-                throw std::invalid_argument("sequence '" + std::string(record.name, record.name_length) + "' is shorter than k");
-            }
-            if (!result.append(record.sequence, record.length)) {
-                throw std::invalid_argument("sequence '" + std::string(record.name, record.name_length) + "' contains a non-ACGT character");
-            }
-            if (result_abundances != nullptr) {
-                result_abundances->push_back(ParseUnitigAbundance(record.comment, record.comment_length));
-            }
-        }
-    };
     gzFile fp = OpenFile(path);
     try {
         if (Threads() > 1) {
@@ -127,7 +136,7 @@ inline PackedSequences ReadUnitigs(std::string &path, int k, RawVector<int64_t> 
             };
             ReadFastaInChunks<Chunk>(fp,
                     [&](FastaReader &reader, Chunk &chunk) {
-                        read_records(reader, chunk.unitigs, abundances != nullptr ? &chunk.abundances : nullptr);
+                        AppendUnitigs(reader, k, chunk.unitigs, abundances != nullptr ? &chunk.abundances : nullptr);
                     },
                     [&](Chunk &chunk) {
                         unitigs.append(chunk.unitigs);
@@ -140,7 +149,7 @@ inline PackedSequences ReadUnitigs(std::string &path, int k, RawVector<int64_t> 
                     });
         } else {
             FastaReader reader(fp);
-            read_records(reader, unitigs, abundances);
+            AppendUnitigs(reader, k, unitigs, abundances);
         }
     } catch (...) {
         gzclose(fp);
@@ -152,6 +161,59 @@ inline PackedSequences ReadUnitigs(std::string &path, int k, RawVector<int64_t> 
     return unitigs;
 }
 
+/// As above but for the memory-efficient variant.
+inline CompactSequences ReadUnitigs(std::string &path, int k, CompactIntegers *abundances) {
+    CompactSequences unitigs(k);
+    ReadFromFasta(path, [&](FastaReader &reader) { AppendUnitigs(reader, k, unitigs, abundances); });
+    unitigs.finish();
+    if (abundances != nullptr) abundances->finish();
+    return unitigs;
+}
+
+namespace bms_detail {
+    /// The buffers for the components of a BMS archive; the one for the abundances may be null.
+    struct ComponentBuffers {
+        OutputBuffer &superstring, &mask, &joins;
+        OutputBuffer *abundances;
+    };
+
+    /// Write the parts of the BMS components for the unitig at the given place, which may be reverse complemented,
+    /// given its overlaps with the previous and the next unitig of the superstring (or -1).
+    template <typename SequencesT>
+    inline void WriteUnitig(const SequencesT &unitigs, const SequencePlace &unitig, bool reversed, int previous_overlap,
+                            int next_overlap, int64_t abundance, int k, ComponentBuffers &out,
+                            greedy_detail::SuperstringStatistics &statistics) {
+        const size_t kmer_count = unitig.length - k + 1;
+        // All nucleotides are printed except for those overlapping with the next unitig.
+        const size_t printed = unitig.length - std::max(next_overlap, 0);
+        greedy_detail::DecodeSimplitig(unitigs, unitig, reversed, 0, printed,
+                                       out.superstring.reserve(printed, greedy_detail::DECODE_OVERRUN));
+        out.mask.fill('1', kmer_count);
+        out.mask.fill('0', printed - kmer_count);
+        statistics.mask.Add(true, kmer_count);
+        statistics.mask.Add(false, printed - kmer_count);
+        out.joins.put(previous_overlap == k - 1 ? '1' : '0');
+        out.joins.fill('0', printed - 1);
+        if (out.abundances != nullptr) {
+            char number[24];
+            size_t digits = FormatInteger(abundance, number);
+            number[digits++] = '\n';
+            std::memcpy(out.abundances->reserve(digits), number, digits);
+        }
+        statistics.length += printed;
+    }
+
+    /// Finish the superstring, the mask, and the joins, and write the log.
+    inline void FinishComponents(std::ostream &superstringf, std::ostream &maskf, std::ostream &joinsf,
+                                 const greedy_detail::SuperstringStatistics &statistics) {
+        superstringf.put('\n');
+        maskf.put('\n');
+        joinsf.put('\n');
+        WriteLog("Finished 3. part: BMS (l=" + std::to_string(statistics.length) + ", ones=" + std::to_string(statistics.mask.ones) +
+                 ", runs=" + std::to_string(statistics.mask.runs) + ").");
+    }
+}
+
 /// Write the BMS components for the superstring given by the joins of the unitigs forming a path in the overlap graph.
 /// If reverse complements are considered, only one of the two complementary paths is output (as in SuperstringFromPath).
 /// The abundances (if abundancesf is not null) are output in the order of the unitigs in the superstring.
@@ -161,34 +223,13 @@ inline size_t BMSFromPath(const SimplitigJoins &joins, const PackedSequences &un
                           const RawVector<int64_t> *abundances, std::ostream *abundancesf) {
     using greedy_detail::OutputBuffer;
     /// The results for a part of the path.
-    struct Part {
-        size_t length = 0;
-        MaskStatistics mask_stats;
-    };
+    typedef greedy_detail::SuperstringStatistics Part;
     const SimplitigPath path(joins, complements);
     // Write the components for the unitigs at the given positions of the path.
-    auto format = [&](size_t begin, size_t end, OutputBuffer &superstring_out, OutputBuffer &mask_out, OutputBuffer &joins_out,
-                      OutputBuffer *abundances_out, Part &part) {
+    auto format = [&](size_t begin, size_t end, bms_detail::ComponentBuffers out, Part &part) {
         path.ForEach(begin, end, [&](size_t index, bool reversed, int previous_overlap, int next_overlap) {
-            size_t unitig_length = unitigs.length(index);
-            size_t kmer_count = unitig_length - k + 1;
-            // All nucleotides are printed except for those overlapping with the next unitig.
-            size_t printed = unitig_length - std::max(next_overlap, 0);
-            greedy_detail::DecodeSimplitig(unitigs, index, reversed, 0, printed,
-                                           superstring_out.reserve(printed, greedy_detail::DECODE_OVERRUN));
-            mask_out.fill('1', kmer_count);
-            mask_out.fill('0', printed - kmer_count);
-            part.mask_stats.Add(true, kmer_count);
-            part.mask_stats.Add(false, printed - kmer_count);
-            joins_out.put(previous_overlap == k - 1 ? '1' : '0');
-            joins_out.fill('0', printed - 1);
-            if (abundances_out != nullptr) {
-                char number[24];
-                size_t digits = bms_detail::FormatInteger((*abundances)[index], number);
-                number[digits++] = '\n';
-                std::memcpy(abundances_out->reserve(digits), number, digits);
-            }
-            part.length += printed;
+            bms_detail::WriteUnitig(unitigs, unitigs.place(index), reversed, previous_overlap, next_overlap,
+                                    out.abundances != nullptr ? (*abundances)[index] : 0, k, out, part);
         }, &unitigs);
     };
     Part total;
@@ -198,23 +239,19 @@ inline size_t BMSFromPath(const SimplitigJoins &joins, const PackedSequences &un
         if (abundancesf != nullptr) streams.push_back(abundancesf);
         greedy_detail::WriteInBatches<Part>(path.size(), greedy_detail::PathBatchSize(unitigs), streams,
                 [&](size_t begin, size_t end, std::vector<OutputBuffer> &buffers, Part &part) {
-                    format(begin, end, buffers[0], buffers[1], buffers[2], abundancesf != nullptr ? &buffers[3] : nullptr, part);
+                    format(begin, end, {buffers[0], buffers[1], buffers[2], abundancesf != nullptr ? &buffers[3] : nullptr}, part);
                 },
                 [&](Part &part, std::vector<OutputBuffer> &) {
                     total.length += part.length;
-                    total.mask_stats.Append(part.mask_stats);
+                    total.mask.Append(part.mask);
                 });
     } else {
         OutputBuffer superstring_out(superstringf), mask_out(maskf), joins_out(joinsf);
         std::optional<OutputBuffer> abundances_out;
         if (abundancesf != nullptr) abundances_out.emplace(*abundancesf);
-        format(0, path.size(), superstring_out, mask_out, joins_out, abundancesf != nullptr ? &*abundances_out : nullptr, total);
+        format(0, path.size(), {superstring_out, mask_out, joins_out, abundancesf != nullptr ? &*abundances_out : nullptr}, total);
     }
-    superstringf.put('\n');
-    maskf.put('\n');
-    joinsf.put('\n');
-    WriteLog("Finished 3. part: BMS (l=" + std::to_string(total.length) + ", ones=" + std::to_string(total.mask_stats.ones) +
-             ", runs=" + std::to_string(total.mask_stats.runs) + ").");
+    bms_detail::FinishComponents(superstringf, maskf, joinsf, total);
     return total.length;
 }
 
@@ -229,6 +266,29 @@ inline size_t BMS(const PackedSequences &unitigs, int k, bool complements,
     auto joins = OverlapHamiltonianPath(unitigs, k, complements);
     WriteLog("Finished 2. part: Hamiltonian path.");
     return BMSFromPath(joins, unitigs, k, complements, superstringf, maskf, joinsf, abundances, abundancesf);
+}
+
+/// As above but by the memory-efficient variant of the global greedy algorithm (see CompactGreedyJoiner), which uses
+/// a single thread. The superstring may be different, as ties are broken in a different way.
+inline size_t BMS(const CompactSequences &unitigs, int k, bool complements,
+                  std::ostream &superstringf, std::ostream &maskf, std::ostream &joinsf,
+                  const CompactIntegers *abundances, std::ostream *abundancesf) {
+    greedy_detail::CompactGreedyJoiner joiner(unitigs, k, complements);
+    joiner.Compute();
+    WriteLog("Finished 2. part: Hamiltonian path.");
+    greedy_detail::SuperstringStatistics statistics;
+    {
+        OutputBuffer superstring_out(superstringf), mask_out(maskf), joins_out(joinsf);
+        std::optional<OutputBuffer> abundances_out;
+        if (abundancesf != nullptr) abundances_out.emplace(*abundancesf);
+        bms_detail::ComponentBuffers out{superstring_out, mask_out, joins_out, abundancesf != nullptr ? &*abundances_out : nullptr};
+        joiner.ForEachOnPath([&](size_t index, const SequencePlace &unitig, bool reversed, int previous_overlap, int next_overlap) {
+            bms_detail::WriteUnitig(unitigs, unitig, reversed, previous_overlap, next_overlap,
+                                    out.abundances != nullptr ? int64_t((*abundances)[index]) : 0, k, out, statistics);
+        }, abundancesf != nullptr ? abundances : nullptr);
+    }
+    bms_detail::FinishComponents(superstringf, maskf, joinsf, statistics);
+    return statistics.length;
 }
 
 namespace bms_detail {

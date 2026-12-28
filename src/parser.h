@@ -101,6 +101,20 @@ gzFile OpenFile(std::string &path) {
     return fp;
 }
 
+/// Call read(reader) with the reader of the given FASTA file (or stdin).
+template <typename ReadF>
+void ReadFromFasta(std::string &path, ReadF &&read) {
+    gzFile fp = OpenFile(path);
+    try {
+        FastaReader reader(fp);
+        read(reader);
+    } catch (...) {
+        gzclose(fp);
+        throw;
+    }
+    gzclose(fp);
+}
+
 
 /// Load a dictionary of k-mers from a fasta file.
 /// If complements is true, add the canonical k-mers.

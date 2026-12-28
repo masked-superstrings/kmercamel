@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """CLI regression tests for kmercamel bms and bms2unitigs; run after make kmercamel."""
+import itertools
 import pathlib
 import subprocess
 import tempfile
@@ -61,11 +62,14 @@ class BMSTest(unittest.TestCase):
             (63, ['A' * 63, 'A' * 62 + 'C']),
             (127, ['A' * 127, 'A' * 126 + 'C']),
         ]
+        # Also with the memory-efficient variant.
+        variants = ([], ['-E'], ['--memory-efficient'])
         for k, sequences in cases:
-            for complements in (False, True):
-                with self.subTest(k=k, sequences=sequences, complements=complements), tempfile.TemporaryDirectory() as directory:
+            for complements, variant in itertools.product((False, True), variants):
+                with self.subTest(k=k, sequences=sequences, complements=complements, variant=variant), \
+                        tempfile.TemporaryDirectory() as directory:
                     directory = pathlib.Path(directory)
-                    args = ['-A'] + ([] if complements else ['-u'])
+                    args = ['-A', *variant] + ([] if complements else ['-u'])
                     result = self.run_bms(directory, k, sequences, args)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     superstring, mask, joins = (
@@ -101,7 +105,7 @@ class BMSTest(unittest.TestCase):
                                      [(str(i), s) for i, s in enumerate(recovered)])
 
                     # The superstring and mask are those of compute -S.
-                    compute_args = [str(BINARY), 'compute', '-k', str(k), '-S'] + ([] if complements else ['-u'])
+                    compute_args = [str(BINARY), 'compute', '-k', str(k), '-S', *variant] + ([] if complements else ['-u'])
                     ms = ''.join(subprocess.run(compute_args + [str(directory / 'unitigs.fa')], capture_output=True,
                                                 text=True, check=True).stdout.splitlines()[1:])
                     self.assertEqual(ms.upper(), superstring)
@@ -145,6 +149,43 @@ class BMSTest(unittest.TestCase):
             result = self.run_bms(directory, 3, ['ACGT'], ['-o', '/dev/null/out'])
             self.assertNotEqual(result.returncode, 0)
             self.assertIn('Cannot open output file', result.stderr)
+
+    def test_memory_efficient_errors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = pathlib.Path(directory)
+            fasta = directory / 'unitigs.fa'
+            fasta.write_text('>0 ka:f:1.0\nACGT\n')
+            # The variant uses a single thread, needs simplitigs or unitigs, and outputs only the min-one mask.
+            for args, message in [
+                (['bms', '-k', '3', '-E', '-t', '2'], 'single thread'),
+                (['compute', '-k', '3', '-S', '-E', '-t', '2'], 'single thread'),
+                (['compute', '-k', '3', '-E'], 'only for the input being simplitigs'),
+                (['compute', '-k', '3', '-E', '-a', 'local-greedy'], 'only for the input being simplitigs'),
+                (['compute', '-k', '3', '-S', '-E', '-M', str(directory / 'max.fa')], 'maskopt'),
+            ]:
+                with self.subTest(args=args):
+                    result = subprocess.run([str(BINARY), *args, str(fasta)], capture_output=True, text=True)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(message, result.stderr)
+            # An explicit single thread is fine.
+            result = self.run_bms(directory, 3, ['ACGT'], ['-E', '-t', '1'])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            # The input is checked in the same way.
+            result = self.run_bms(directory, 3, ['ACNGT'], ['-E'])
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('non-ACGT', result.stderr)
+            result = self.run_bms(directory, 3, [], ['-E'])
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('contains no sequences', result.stderr)
+            fasta.write_text('>0\nAC\n')
+            result = subprocess.run([str(BINARY), 'compute', '-k', '3', '-S', '-E', str(fasta)], capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('contains no k-mers', result.stderr)
+            # Sequences are split at other characters than ACGT when computing a masked superstring.
+            fasta.write_text('>0\nACGTNNGGTTNAC\n')
+            result = subprocess.run([str(BINARY), 'compute', '-k', '4', '-S', '-E', '-u', str(fasta)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(result.stdout.splitlines()[1], ('AcgtGgtt', 'GgttAcgt'))
 
     def test_bms2unitigs_output_names(self):
         with tempfile.TemporaryDirectory() as directory:
